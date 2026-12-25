@@ -1,0 +1,765 @@
+"""Rich/Typer CLI for gpu-router: multi-account Kaggle 2xT4 + Colab Free + OpenRouter."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Optional
+
+import typer
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+from gpu_router import __version__
+from gpu_router.backends.colab_backend import (
+    fetch_all_colab_quotas,
+    login_colab_account,
+    run_colab_tunnel_loop,
+    select_best_colab_account,
+    start_colab,
+    stop_colab,
+)
+from gpu_router.backends.kaggle_backend import (
+    fetch_account_quota,
+    fetch_all_quotas,
+    get_account_username,
+    get_kaggle_remote_status,
+    select_best_account,
+    start_kaggle,
+    stop_kaggle_remote,
+)
+from gpu_router.backends.openrouter_backend import build_openrouter_upstream
+from gpu_router.catalog import MODELS, get_model
+from gpu_router.config import (
+    CONFIG_PATH,
+    KAGGLE_ACCOUNTS_DIR,
+    LOGS_DIR,
+    KaggleAccount,
+    RouterConfig,
+    find_colab_account,
+    find_kaggle_account,
+    load_config,
+    load_state,
+    resolve_openrouter_api_key,
+    save_config,
+    update_state,
+)
+from gpu_router.opencode import register_opencode_provider, sync_opencode_context_if_registered
+from gpu_router.platform_utils import find_cli, safe_chmod
+from gpu_router.proxy import (
+    PROXY_LOG,
+    ensure_proxy_running,
+    is_proxy_running,
+    run_proxy_forever,
+    stop_proxy,
+)
+
+app = typer.Typer(
+    name="gpu-router",
+    help="Multi-account Kaggle 2xT4 + Colab Free T4 + OpenRouter router for OpenCode.",
+    invoke_without_command=True,
+)
+account_app = typer.Typer(help="Manage pooled Kaggle and Colab accounts.")
+opencode_app = typer.Typer(help="Configure and launch OpenCode with gpu-router.")
+config_app = typer.Typer(help="Inspect and edit router configuration.")
+cache_app = typer.Typer(help="Manage private Kaggle Dataset caches for instant cold starts.")
+app.add_typer(account_app, name="account")
+app.add_typer(opencode_app, name="opencode")
+app.add_typer(config_app, name="config")
+app.add_typer(cache_app, name="cache")
+
+console = Console()
+
+
+@app.callback()
+def _default_entry(ctx: typer.Context) -> None:
+    """Launch the interactive TUI dashboard when called without a subcommand."""
+    if ctx.invoked_subcommand is None:
+        from gpu_router.tui import run_tui
+        run_tui()
+
+
+@app.command("ui")
+def ui_cmd() -> None:
+    """Open the full-screen interactive TUI dashboard."""
+    from gpu_router.tui import run_tui
+    run_tui()
+
+
+def _fmt_duration(seconds: float) -> str:
+    s = max(0, int(seconds))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    if h:
+        return f"{h}h {m:02d}m"
+    return f"{m}m {sec:02d}s"
+
+
+def _stop_active_backend(cfg: RouterConfig, quiet: bool = False) -> None:
+    st = load_state()
+    active = st.active
+    if active is None:
+        return
+    if active.provider == "kaggle":
+        if not quiet:
+            console.print(f"[yellow]Sending remote shutdown to Kaggle ({active.account_name} / {active.kernel_id})...[/yellow]")
+        ok = stop_kaggle_remote(active)
+        if not quiet:
+            if ok:
+                console.print("[green]✓ Kaggle kernel acknowledged shutdown.[/green]")
+            else:
+                console.print(
+                    f"[yellow]! Remote shutdown endpoint unreachable. If still running, stop at: "
+                    f"https://www.kaggle.com/code/{active.kernel_id} → View versions → Cancel run[/yellow]"
+                )
+    elif active.provider == "colab":
+        if not quiet:
+            console.print(f"[yellow]Stopping Colab session '{cfg.colab_session_name}-{active.account_name}'...[/yellow]")
+        stop_colab(cfg, active=active)
+    update_state(lambda s: setattr(s, "active", None))
+
+
+def _activate_upstream(upstream) -> None:
+    def _apply(st):
+        st.active = upstream
+        st.history.append(
+            {
+                "ts": time.time(),
+                "provider": upstream.provider,
+                "account": upstream.account_name,
+                "model": upstream.model_alias,
+            }
+        )
+        st.history = st.history[-50:]
+
+    update_state(_apply)
+    sync_opencode_context_if_registered(load_config(), upstream.ctx)
+
+
+def _print_ready(cfg: RouterConfig, upstream) -> None:
+    base = f"http://{cfg.proxy_host}:{cfg.proxy_port}/v1"
+    body = Text()
+    body.append("Provider   : ", style="dim")
+    body.append(f"{upstream.provider}", style="bold cyan")
+    if upstream.account_name:
+        body.append(f" (account: {upstream.account_name}")
+        if upstream.username:
+            body.append(f" / {upstream.username}")
+        body.append(")")
+    body.append("\nModel      : ", style="dim")
+    body.append(f"{upstream.model_alias}", style="bold green")
+    body.append(f"  [ctx={upstream.ctx}]\n", style="dim")
+    body.append("Proxy URL  : ", style="dim")
+    body.append(f"{base}\n", style="bold cyan")
+    body.append("OpenCode   : ", style="dim")
+    body.append(f"gpu-router/{cfg.virtual_model_name}\n", style="bold white")
+    body.append("API Key    : ", style="dim")
+    body.append(f"{cfg.proxy_api_key}\n", style="white")
+    body.append("Idle Stop  : ", style="dim")
+    body.append(f"{cfg.idle_minutes} min auto-shutdown", style="yellow")
+    if upstream.kernel_id:
+        body.append(f"\nKernel     : ", style="dim")
+        body.append(f"https://www.kaggle.com/code/{upstream.kernel_id}")
+    console.print(Panel(body, title="[bold green]● gpu-router READY[/bold green]", border_style="green"))
+
+
+@app.command()
+def version() -> None:
+    """Show gpu-router version."""
+    console.print(f"gpu-router {__version__}")
+
+
+@app.command("help")
+def help_cmd() -> None:
+    """Show a quick command reference for gpu-router."""
+    body = Text()
+    body.append("Interface\n", style="bold #fab283")
+    body.append("  gpu-router                              open TUI menu\n")
+    body.append("  gpu-router ui                           same as above\n")
+    body.append("  gpu-router help                         this reference\n\n")
+
+    body.append("GPU Control\n", style="bold #fab283")
+    body.append("  gpu-router up [model] [--provider ...]  launch best available backend\n")
+    body.append("  gpu-router down [--stop-proxy]          stop remote GPU immediately\n")
+    body.append("  gpu-router switch <kaggle|colab|openrouter>\n")
+    body.append("  gpu-router status                       live status, tok/s, idle timer\n")
+    body.append("  gpu-router quota                        quotas across all accounts\n")
+    body.append("  gpu-router models                       uncensored models catalog\n")
+    body.append("  gpu-router logs [--proxy] [-n 80]       tail logs\n\n")
+
+    body.append("Account Pools (Kaggle + Colab)\n", style="bold #fab283")
+    body.append("  gpu-router account list\n")
+    body.append("  gpu-router account add kaggle <name>    add Kaggle (isolated dir)\n")
+    body.append("  gpu-router account add colab  <name>    add Colab (OS keyring slot)\n")
+    body.append("  gpu-router account toggle <name> --on|--off\n")
+    body.append("  gpu-router account remove <name> [-p kaggle|colab]\n")
+    body.append("  gpu-router account strategy <most_remaining|soonest_refresh|priority>\n\n")
+
+    body.append("Private Kaggle Dataset Cache (0s download)\n", style="bold #fab283")
+    body.append("  gpu-router cache prepare <model> -o ./dir\n")
+    body.append("  gpu-router cache link <model> <owner/dataset-slug>\n")
+    body.append("  gpu-router cache list / remove <model>\n\n")
+
+    body.append("OpenCode & Config\n", style="bold #fab283")
+    body.append("  gpu-router opencode init [--set-default]\n")
+    body.append("  gpu-router config show\n")
+    body.append("  gpu-router config set <key> <value>\n")
+    body.append("    (idle_minutes, auto_rotate_quota, require_proxy_auth, default_kaggle_model)\n")
+    console.print(Panel(body, title=f"[bold #fab283]gpu-router v{__version__} — help[/bold #fab283]", border_style="#fab283"))
+
+
+@app.command()
+def models() -> None:
+    """List verified uncensored GGUF models for Kaggle 2xT4 and Colab Free 1xT4."""
+    tbl = Table(title="Verified Uncensored Models", show_lines=False)
+    tbl.add_column("Key", style="bold cyan", no_wrap=True)
+    tbl.add_column("Tier", style="magenta", no_wrap=True)
+    tbl.add_column("Arch", no_wrap=True)
+    tbl.add_column("VRAM", justify="right", no_wrap=True)
+    tbl.add_column("RAM tbl", justify="right", no_wrap=True)
+    tbl.add_column("Ctx", justify="right", no_wrap=True)
+    tbl.add_column("tok/s*", justify="right", no_wrap=True)
+    tbl.add_column("Notes")
+    for m in MODELS.values():
+        key = f"{m.key} ★" if m.recommended else m.key
+        tbl.add_row(
+            key,
+            m.tier,
+            m.arch,
+            f"{m.vram_gb:.1f}G",
+            f"{m.ram_table_gb:.1f}G" if m.ram_table_gb else "—",
+            str(m.default_ctx),
+            m.est_tps or "—",
+            m.notes,
+        )
+    console.print(tbl)
+
+
+@app.command()
+def quota() -> None:
+    """Query weekly GPU quota across ALL connected Kaggle accounts + Colab + OpenRouter."""
+    cfg = load_config()
+    tbl = Table(title="Quota Pool & Backends")
+    tbl.add_column("Provider", style="cyan", no_wrap=True)
+    tbl.add_column("Account", style="bold", no_wrap=True)
+    tbl.add_column("Username", no_wrap=True)
+    tbl.add_column("Used", justify="right", no_wrap=True)
+    tbl.add_column("Remaining", justify="right", style="green", no_wrap=True)
+    tbl.add_column("Total", justify="right", no_wrap=True)
+    tbl.add_column("Refresh / Info")
+    tbl.add_column("Status", no_wrap=True)
+
+    total_rem = 0.0
+    total_cap = 0.0
+    with console.status("[cyan]Checking Kaggle quotas in parallel...[/cyan]"):
+        k_quotas = fetch_all_quotas(cfg)
+    for acc, q in zip(cfg.kaggle_accounts, k_quotas):
+        status = "[green]OK[/green]" if (q.ok and acc.enabled) else ("[dim]disabled[/dim]" if not acc.enabled else f"[red]ERR[/red]")
+        if q.ok and acc.enabled:
+            total_rem += q.remaining_hours
+            total_cap += q.total_hours
+        tbl.add_row(
+            "kaggle (2×T4)",
+            acc.name,
+            q.username or acc.username or "—",
+            f"{q.used_hours:.2f}h" if q.ok else "—",
+            f"{q.remaining_hours:.2f}h" if q.ok else "—",
+            f"{q.total_hours:.2f}h" if q.ok else "—",
+            q.refresh_at if q.ok else q.error[:45],
+            status,
+        )
+
+    for cq in fetch_all_colab_quotas(cfg):
+        tbl.add_row(
+            "colab (1×T4)",
+            cq.account,
+            "—",
+            "—",
+            "free" if cq.ok else "—",
+            "—",
+            cq.refresh_at if cq.ok else cq.error[:45],
+            "[green]OK[/green]" if cq.ok else "[yellow]auth needed[/yellow]",
+        )
+
+    or_key = resolve_openrouter_api_key(cfg)
+    tbl.add_row(
+        "openrouter",
+        "fallback",
+        "—",
+        "—",
+        ":free" if (cfg.openrouter_enabled and or_key) else "—",
+        "—",
+        cfg.openrouter_model,
+        "[green]READY[/green]" if (cfg.openrouter_enabled and or_key) else "[dim]off/no key[/dim]",
+    )
+    console.print(tbl)
+    console.print(f"\n[bold]Total Kaggle GPU pool:[/bold] [green]{total_rem:.2f}h[/green] / {total_cap:.2f}h ({len(cfg.kaggle_accounts)} acct.)")
+
+
+@app.command()
+def up(
+    model: Optional[str] = typer.Argument(None, help="Model key from `gpu-router models`."),
+    provider: str = typer.Option("auto", "--provider", "-p", help="auto | kaggle | colab | openrouter"),
+    account: Optional[str] = typer.Option(None, "--account", "-a", help="Specific Kaggle account name."),
+    ctx: Optional[int] = typer.Option(None, "--ctx", "-c", help="Context length override."),
+    set_opencode: bool = typer.Option(False, "--opencode", help="Register gpu-router in OpenCode and set default."),
+) -> None:
+    """Start the local proxy and launch the best available backend (auto-failover across Kaggle accounts)."""
+    cfg = load_config()
+    if not ensure_proxy_running(cfg):
+        console.print(f"[red]Failed to start local proxy. Check {PROXY_LOG}[/red]")
+        raise typer.Exit(1)
+
+    if set_opencode:
+        p = register_opencode_provider(cfg, set_default=True)
+        console.print(f"[green]✓ OpenCode updated:[/green] {p}")
+
+    order = cfg.backend_order if provider == "auto" else [provider]
+    last_err = ""
+
+    for prov in order:
+        if prov == "kaggle":
+            tried: set[str] = set()
+            while True:
+                acc, q = select_best_account(cfg, preferred_name=account, exclude_names=tried)
+                if acc is None:
+                    if not tried:
+                        console.print("[yellow]No Kaggle accounts available with enough quota.[/yellow]")
+                    break
+                tried.add(acc.name)
+                m_key = model or cfg.default_kaggle_model
+                m_prof = get_model(m_key)
+                if m_prof.tier != "kaggle" and model is None:
+                    m_prof = get_model(cfg.default_kaggle_model)
+                console.print(
+                    f"[cyan]▸ Selected Kaggle account [bold]{acc.name}[/bold] ({q.username or '?'}, "
+                    f"[green]{q.remaining_hours:.2f}h[/green] left) · model [bold]{m_prof.key}[/bold][/cyan]"
+                )
+                try:
+                    def _prog(msg: str) -> None:
+                        console.print(f"  [dim]{msg}[/dim]")
+
+                    upstream = start_kaggle(cfg, acc, m_prof, ctx=ctx, on_progress=_prog)
+                    _activate_upstream(upstream)
+                    _print_ready(cfg, upstream)
+                    return
+                except Exception as exc:
+                    last_err = str(exc)
+                    console.print(f"[red]✗ Kaggle '{acc.name}' failed: {exc}[/red]")
+                    acc.last_error = str(exc)[:200]
+                    acc.cooldown_until = time.time() + 300
+                    save_config(cfg)
+                    if account:
+                        break
+                    console.print("[yellow]↻ Failing over to next account / backend...[/yellow]")
+
+        elif prov == "colab":
+            m_key = model or cfg.default_colab_model
+            m_prof = get_model(m_key)
+            if m_prof.tier != "colab" and provider == "auto":
+                m_prof = get_model(cfg.default_colab_model)
+            tried_c: set[str] = set()
+            while True:
+                cacc = select_best_colab_account(cfg, preferred_name=account, exclude_names=tried_c)
+                if cacc is None:
+                    if not tried_c:
+                        console.print("[yellow]No Colab accounts available.[/yellow]")
+                    break
+                tried_c.add(cacc.name)
+                console.print(f"[cyan]▸ Trying Colab Free 1×T4 ([bold]{cacc.name}[/bold]) · model [bold]{m_prof.key}[/bold][/cyan]")
+                try:
+                    upstream = start_colab(
+                        cfg,
+                        m_prof,
+                        ctx=ctx,
+                        account=cacc,
+                        on_progress=lambda msg: console.print(f"  [dim]{msg}[/dim]"),
+                    )
+                    _activate_upstream(upstream)
+                    _print_ready(cfg, upstream)
+                    return
+                except Exception as exc:
+                    last_err = str(exc)
+                    cacc.cooldown_until = time.time() + 300
+                    cacc.last_error = str(exc)[:200]
+                    save_config(cfg)
+                    console.print(f"[red]✗ Colab ({cacc.name}) failed: {exc}[/red]")
+                    if account:
+                        break
+
+        elif prov == "openrouter":
+            upstream = build_openrouter_upstream(cfg)
+            if upstream is not None:
+                _activate_upstream(upstream)
+                _print_ready(cfg, upstream)
+                return
+            console.print("[yellow]OpenRouter fallback is disabled or missing API key.[/yellow]")
+
+    console.print(f"[red]Could not start any backend.[/red] {last_err}")
+    raise typer.Exit(1)
+
+
+@app.command()
+def down(stop_local_proxy: bool = typer.Option(False, "--stop-proxy", help="Also stop the local proxy daemon.")) -> None:
+    """Stop active remote GPU session immediately (frees quota)."""
+    cfg = load_config()
+    _stop_active_backend(cfg)
+    if stop_local_proxy:
+        stop_proxy(cfg)
+        console.print("[green]✓ Local proxy stopped.[/green]")
+
+
+@app.command()
+def switch(
+    provider: str = typer.Argument(..., help="kaggle | colab | openrouter"),
+    model: Optional[str] = typer.Option(None, "--model", "-m"),
+    account: Optional[str] = typer.Option(None, "--account", "-a"),
+    ctx: Optional[int] = typer.Option(None, "--ctx", "-c"),
+) -> None:
+    """Gracefully stop current backend and hot-swap to another provider/account."""
+    cfg = load_config()
+    _stop_active_backend(cfg)
+    up(model=model, provider=provider, account=account, ctx=ctx, set_opencode=False)
+
+
+@app.command()
+def status() -> None:
+    """Show proxy state, active backend, live remote telemetry, and idle countdown."""
+    cfg = load_config()
+    st = load_state()
+    proxy_ok = is_proxy_running(cfg)
+    active = st.active
+
+    txt = Text()
+    txt.append("Proxy      : ", style="dim")
+    txt.append("ONLINE" if proxy_ok else "OFFLINE", style="bold green" if proxy_ok else "bold red")
+    txt.append(f"  http://{cfg.proxy_host}:{cfg.proxy_port}/v1\n", style="cyan")
+    txt.append("Requests   : ", style="dim")
+    txt.append(f"{st.total_requests}\n")
+
+    if active is None:
+        txt.append("Active GPU : ", style="dim")
+        fb = build_openrouter_upstream(cfg)
+        if fb:
+            txt.append(f"none (fallback: openrouter/{fb.model_alias})\n", style="yellow")
+        else:
+            txt.append("none (offline)\n", style="red")
+    else:
+        txt.append("Active     : ", style="dim")
+        txt.append(f"{active.provider}", style="bold cyan")
+        if active.account_name:
+            txt.append(f" ({active.account_name} / {active.username or '?'})")
+        txt.append(f"\nModel      : ", style="dim")
+        txt.append(f"{active.model_alias} [ctx={active.ctx}]\n", style="bold green")
+        txt.append("Uptime     : ", style="dim")
+        txt.append(f"{_fmt_duration(time.time() - active.started_at)}\n")
+        if active.provider == "kaggle":
+            rstat = get_kaggle_remote_status(active)
+            if rstat:
+                txt.append("Remote     : ", style="dim")
+                txt.append(
+                    f"reqs={rstat.get('request_count')} | "
+                    f"idle_left={_fmt_duration(rstat.get('idle_remaining_s', 0))} | "
+                    f"smoke={rstat.get('smoke_tps')} tok/s | "
+                    f"tools={'OK' if rstat.get('tool_call_ok') else 'WARN'}\n",
+                    style="green",
+                )
+                for g in rstat.get("gpus", []):
+                    txt.append(f"  GPU      : {g}\n", style="dim")
+            else:
+                txt.append("Remote     : unreachable\n", style="red")
+    console.print(Panel(txt, title="[bold]gpu-router status[/bold]", border_style="cyan"))
+
+
+@app.command()
+def logs(
+    lines: int = typer.Option(50, "--lines", "-n"),
+    proxy: bool = typer.Option(False, "--proxy", help="Show local proxy log instead of backend log."),
+) -> None:
+    """Print tail of the latest backend or proxy log."""
+    if proxy:
+        p = PROXY_LOG
+    else:
+        st = load_state()
+        if st.active and st.active.provider == "kaggle":
+            p = LOGS_DIR / f"kaggle-{st.active.account_name}.log"
+        elif st.active and st.active.provider == "colab":
+            p = LOGS_DIR / f"colab-tunnel-{load_config().colab_session_name}.log"
+        else:
+            candidates = sorted(LOGS_DIR.glob("*.log"), key=lambda x: x.stat().st_mtime, reverse=True)
+            if not candidates:
+                console.print("[yellow]No logs yet.[/yellow]")
+                return
+            p = candidates[0]
+    if not p.exists():
+        console.print(f"[yellow]File not found: {p}[/yellow]")
+        return
+    console.print(f"[dim]--- {p} ---[/dim]")
+    console.print("\n".join(p.read_text(errors="replace").splitlines()[-lines:]))
+
+
+@app.command("proxy-serve", hidden=True)
+def proxy_serve() -> None:
+    run_proxy_forever()
+
+
+@app.command("colab-tunnel-serve", hidden=True)
+def colab_tunnel_serve(cfg_path: str, session: str, key_path: str) -> None:
+    run_colab_tunnel_loop(cfg_path, session, key_path)
+
+
+# --- Multi-account Kaggle pool commands ---
+@account_app.command("list")
+def account_list() -> None:
+    """List configured Kaggle and Colab accounts in the pools."""
+    cfg = load_config()
+    tbl = Table(title=f"Account Pool (Kaggle strategy: {cfg.kaggle_selection_strategy})")
+    tbl.add_column("Provider", style="magenta", no_wrap=True)
+    tbl.add_column("Name", style="bold cyan", no_wrap=True)
+    tbl.add_column("Identity", no_wrap=True)
+    tbl.add_column("Enabled", no_wrap=True)
+    tbl.add_column("Priority", justify="right", no_wrap=True)
+    tbl.add_column("Last Remaining", justify="right", no_wrap=True)
+    for acc in cfg.kaggle_accounts:
+        rem = f"{acc.last_remaining_hours:.2f}h" if acc.last_remaining_hours is not None else "—"
+        tbl.add_row(
+            "kaggle",
+            acc.name,
+            acc.username or "—",
+            "[green]yes[/green]" if acc.enabled else "[red]no[/red]",
+            str(acc.priority),
+            rem,
+        )
+    for acc in cfg.colab_accounts:
+        tbl.add_row(
+            "colab",
+            acc.name,
+            acc.email or "—",
+            "[green]yes[/green]" if acc.enabled else "[red]no[/red]",
+            str(acc.priority),
+            "free T4",
+        )
+    console.print(tbl)
+
+
+@account_app.command("add")
+def account_add(
+    provider: str = typer.Argument(..., help="kaggle | colab"),
+    name: str = typer.Argument(..., help="Short label for this account (e.g. work, alt2)."),
+    priority: int = typer.Option(100, "--priority", help="Tie-break priority (lower = first)."),
+) -> None:
+    """Authenticate and add a new Kaggle or Google Colab account to the pool."""
+    cfg = load_config()
+    if provider == "colab":
+        if find_colab_account(cfg, name):
+            console.print(f"[red]Colab account '{name}' already exists.[/red]")
+            raise typer.Exit(1)
+        console.print(f"[cyan]Starting Colab login for [bold]{name}[/bold] (stored in OS keyring)...[/cyan]")
+        acc, q = login_colab_account(name, priority=priority)
+        cfg.colab_accounts.append(acc)
+        save_config(cfg)
+        console.print(f"[green]✓ Added colab/{name}[/green] ({'ready' if q.ok else q.error})")
+        return
+
+    if provider != "kaggle":
+        console.print("[red]Valid providers: kaggle | colab[/red]")
+        raise typer.Exit(1)
+    if find_kaggle_account(cfg, name):
+        console.print(f"[red]Account '{name}' already exists.[/red]")
+        raise typer.Exit(1)
+
+    kdir = KAGGLE_ACCOUNTS_DIR / name
+    kdir.mkdir(parents=True, exist_ok=True)
+    safe_chmod(kdir, 0o700)
+
+    env = os.environ.copy()
+    env["KAGGLE_CONFIG_DIR"] = str(kdir)
+    kaggle_bin = find_cli("kaggle")
+
+    console.print(f"[cyan]Starting Kaggle login for [bold]{name}[/bold] (in {kdir})...[/cyan]")
+    res = subprocess.run([kaggle_bin, "auth", "login"], env=env)
+    if res.returncode != 0:
+        console.print("[red]Authorization aborted.[/red]")
+        raise typer.Exit(1)
+
+    acc = KaggleAccount(name=name, config_dir=str(kdir), priority=priority)
+    acc.username = get_account_username(acc)
+    q = fetch_account_quota(acc)
+    if q.ok:
+        acc.last_remaining_hours = q.remaining_hours
+        acc.last_total_hours = q.total_hours
+        acc.last_refresh_at = q.refresh_at
+    cfg.kaggle_accounts.append(acc)
+    save_config(cfg)
+    console.print(
+        f"[green]✓ Added kaggle/{name} ({acc.username or '?'}) — "
+        f"{q.remaining_hours:.2f}h / {q.total_hours:.2f}h GPU available[/green]"
+    )
+
+
+@account_app.command("remove")
+def account_remove(
+    name: str = typer.Argument(...),
+    provider: str = typer.Option("auto", "--provider", "-p", help="auto | kaggle | colab"),
+) -> None:
+    """Remove a Kaggle or Colab account from the pool config."""
+    cfg = load_config()
+    removed = False
+    if provider in ("auto", "kaggle"):
+        before = len(cfg.kaggle_accounts)
+        cfg.kaggle_accounts = [a for a in cfg.kaggle_accounts if a.name != name]
+        removed = removed or len(cfg.kaggle_accounts) < before
+    if provider in ("auto", "colab"):
+        before = len(cfg.colab_accounts)
+        cfg.colab_accounts = [a for a in cfg.colab_accounts if a.name != name]
+        removed = removed or len(cfg.colab_accounts) < before
+    if not removed:
+        console.print(f"[red]Account '{name}' not found.[/red]")
+        raise typer.Exit(1)
+    save_config(cfg)
+    console.print(f"[green]✓ Account '{name}' removed from pool.[/green]")
+
+
+@account_app.command("toggle")
+def account_toggle(name: str = typer.Argument(...), enabled: bool = typer.Option(..., "--on/--off")) -> None:
+    """Enable or disable a Kaggle account in the pool."""
+    cfg = load_config()
+    acc = find_kaggle_account(cfg, name)
+    if not acc:
+        console.print(f"[red]Account '{name}' not found.[/red]")
+        raise typer.Exit(1)
+    acc.enabled = enabled
+    acc.cooldown_until = 0.0
+    save_config(cfg)
+    console.print(f"[green]✓ Account '{name}' → {'enabled' if enabled else 'disabled'}.[/green]")
+
+
+@account_app.command("strategy")
+def account_strategy(strategy: str = typer.Argument(..., help="most_remaining | soonest_refresh | priority")) -> None:
+    """Set Kaggle multi-account selection strategy."""
+    if strategy not in ("most_remaining", "soonest_refresh", "priority"):
+        console.print("[red]Valid strategies: most_remaining | soonest_refresh | priority[/red]")
+        raise typer.Exit(1)
+    cfg = load_config()
+    cfg.kaggle_selection_strategy = strategy  # type: ignore[assignment]
+    save_config(cfg)
+    console.print(f"[green]✓ Kaggle selection strategy: {strategy}[/green]")
+
+
+# --- OpenCode integration ---
+@opencode_app.command("init")
+def opencode_init(set_default: bool = typer.Option(False, "--set-default", help="Set gpu-router as default OpenCode model.")) -> None:
+    """Register gpu-router as a custom OpenAI-compatible provider in OpenCode."""
+    cfg = load_config()
+    ensure_proxy_running(cfg)
+    path = register_opencode_provider(cfg, set_default=set_default)
+    console.print(f"[green]✓ Registered 'gpu-router' provider in {path}[/green]")
+    console.print(f"  Model: [bold]gpu-router/{cfg.virtual_model_name}[/bold]")
+    console.print(f"  Base URL: [cyan]http://{cfg.proxy_host}:{cfg.proxy_port}/v1[/cyan]")
+
+
+# --- Config commands ---
+@config_app.command("show")
+def config_show() -> None:
+    """Display current router configuration."""
+    cfg = load_config()
+    console.print(f"[dim]{CONFIG_PATH}[/dim]")
+    safe = cfg.model_dump()
+    safe["proxy_api_key"] = safe["proxy_api_key"][:14] + "..."
+    console.print_json(data=safe)
+
+
+@config_app.command("set")
+def config_set(key: str = typer.Argument(...), value: str = typer.Argument(...)) -> None:
+    """Update a scalar setting in config.json."""
+    cfg = load_config()
+    data = cfg.model_dump()
+    if key not in data:
+        console.print(f"[red]Unknown key '{key}'.[/red]")
+        raise typer.Exit(1)
+    cur = data[key]
+    if isinstance(cur, bool):
+        parsed = value.lower() in ("1", "true", "yes", "on")
+    elif isinstance(cur, int):
+        parsed = int(value)
+    elif isinstance(cur, float):
+        parsed = float(value)
+    elif isinstance(cur, list):
+        parsed = [x.strip() for x in value.split(",") if x.strip()]
+    else:
+        parsed = value
+    data[key] = parsed
+    save_config(RouterConfig.model_validate(data))
+    console.print(f"[green]✓ {key} = {parsed!r}[/green]")
+
+
+# --- Private Kaggle Dataset cache commands ---
+@cache_app.command("list")
+def cache_list() -> None:
+    """List linked private Kaggle Datasets used for zero-download model starts."""
+    cfg = load_config()
+    if not cfg.kaggle_dataset_cache:
+        console.print("[dim]No dataset caches linked. Example: gpu-router cache link qwen4-35b user/qwen4-35b-gguf[/dim]")
+        return
+    tbl = Table(title="Linked Kaggle Dataset Caches")
+    tbl.add_column("Model Key", style="bold cyan", no_wrap=True)
+    tbl.add_column("Dataset (owner/slug)", style="green")
+    for k, v in cfg.kaggle_dataset_cache.items():
+        tbl.add_row(k, v)
+    console.print(tbl)
+
+
+@cache_app.command("link")
+def cache_link(
+    model_key: str = typer.Argument(..., help="Model key from `gpu-router models`."),
+    dataset_ref: str = typer.Argument(..., help="Private Kaggle Dataset slug: owner/dataset-slug"),
+) -> None:
+    """Link a private Kaggle Dataset so `server.py` mounts weights from /kaggle/input/ (0s download)."""
+    get_model(model_key)
+    if "/" not in dataset_ref:
+        console.print("[red]Expected format: owner/dataset-slug[/red]")
+        raise typer.Exit(1)
+    cfg = load_config()
+    cfg.kaggle_dataset_cache[model_key] = dataset_ref
+    save_config(cfg)
+    console.print(f"[green]✓ {model_key} → {dataset_ref} (attached via dataset_sources)[/green]")
+
+
+@cache_app.command("remove")
+def cache_remove(model_key: str = typer.Argument(...)) -> None:
+    """Unlink a cached Kaggle Dataset for a model."""
+    cfg = load_config()
+    if model_key not in cfg.kaggle_dataset_cache:
+        console.print(f"[yellow]No cache linked for '{model_key}'.[/yellow]")
+        return
+    del cfg.kaggle_dataset_cache[model_key]
+    save_config(cfg)
+    console.print(f"[green]✓ Cache unlinked for '{model_key}'.[/green]")
+
+
+@cache_app.command("prepare")
+def cache_prepare(
+    model_key: str = typer.Argument(..., help="Model key to generate dataset-metadata.json for."),
+    out_dir: str = typer.Option("./kaggle-cache", "--out", "-o", help="Directory to write dataset-metadata.json."),
+    account: Optional[str] = typer.Option(None, "--account", "-a"),
+) -> None:
+    """Generate a private dataset-metadata.json and exact upload instructions."""
+    import json
+    m = get_model(model_key)
+    cfg = load_config()
+    acc = find_kaggle_account(cfg, account) if account else (cfg.kaggle_accounts[0] if cfg.kaggle_accounts else None)
+    user = (acc.username if acc and acc.username else "YOUR_USERNAME")
+    slug = f"gguf-{model_key}"
+    p = Path(out_dir)
+    p.mkdir(parents=True, exist_ok=True)
+    meta = {"title": slug, "id": f"{user}/{slug}", "licenses": [{"name": "other"}]}
+    (p / "dataset-metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
+    console.print(f"[green]✓ Created {p / 'dataset-metadata.json'}[/green]")
+    console.print(f"  1. Place files in [bold]{p}[/bold]: {', '.join([m.filename, *m.extra_files])}")
+    console.print(f"  2. Upload (private): [cyan]kaggle datasets create -p {p}[/cyan]")
+    console.print(f"  3. Link it: [cyan]gpu-router cache link {model_key} {user}/{slug}[/cyan]")

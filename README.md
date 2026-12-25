@@ -1,0 +1,200 @@
+<div align="center">
+
+# gpu-router
+
+**Turn free Kaggle (`2× T4`) & Google Colab (`1× T4`) quotas into one fast, persistent OpenAI-compatible LLM endpoint for OpenCode.**
+
+[![CI](https://github.com/ROMAN1089/gpu-router/actions/workflows/ci.yml/badge.svg)](https://github.com/ROMAN1089/gpu-router/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](#installation)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+*Up to **81.2 tok/s** decode · **468.6 tok/s** prefill · **0.32s TTFT** on **free** Kaggle `2× Tesla T4` (verified live)*
+
+</div>
+
+---
+
+## Architecture
+
+```text
+OpenCode / any OpenAI client
+        │  http://127.0.0.1:18100/v1   (fixed URL, fixed model: gpu-router/uncensored)
+        ▼
+┌────────────────────────────────────┐
+│      gpu-router Local Proxy        │  • keep-alive HTTP/SSE pooling
+│  (auto URL sync + quota watcher)   │  • flock-safe state & optional Bearer auth
+└──────────────┬─────────────────────┘
+               │
+               ├── [1] Kaggle 2×T4 Pool   (isolated KAGGLE_CONFIG_DIR per account)
+               │         └─ llama-server CUDA 12.8 + Cloudflare Quick Tunnel
+               │         └─ /__control/shutdown + 20m idle auto-stop
+               │
+               ├── [2] Colab Free 1×T4    (OS keyring encrypted slots per account)
+               │         └─ auto-reconnecting Python SSH tunnel + idle auto-stop
+               │
+               └── [3] OpenRouter :free   (instant fallback while GPU is off/warming)
+```
+
+---
+
+## Features
+
+- **Cross-platform out of the box** — works on **Linux, macOS, and Windows** (uses `fcntl`/`msvcrt` locks, OS keyring via `keyring`, pure-Python SSH reconnect loop, zero `pkill`/`secret-tool` hard requirements).
+- **Minimal, zero-lag OpenCode-style TUI** — launches in **~35–45 ms** with zero blocking calls on the UI thread.
+- **Multi-account Kaggle pooling** — connect 2, 3, or N Kaggle accounts (30 GPU hrs/week each!), check combined quotas in parallel, and auto-rotate mid-session using `most_remaining`, `soonest_refresh`, or `priority`.
+- **Multi-account Google Colab Free pooling** — isolated session files and encrypted per-account OAuth slots in your OS keyring (SecretService/KWallet on Linux, Keychain on macOS, Credential Locker on Windows).
+- **One-click OpenCode patching** — sets or restores `gpu-router/uncensored` directly from the TUI (or `gpu-router opencode init`) while preserving your existing providers (e.g. OpenRouter).
+- **Instant remote shutdown from CLI** — `gpu-router down` calls a Bearer-protected `POST /__control/shutdown` endpoint so Kaggle kernels stop cleanly in ~1s without opening a browser.
+- **Idle auto-shutdown** — both Kaggle and Colab remote wrappers self-terminate after `idle_minutes` (default `20m`).
+- **Live `cloudflared` URL rotation** — keeps a detached `kaggle kernels logs -f` stream alive and hot-swaps the tunnel URL automatically if it drops.
+- **Private Kaggle Dataset caching** — mount GGUF weights from `/kaggle/input/` with `0s` download time using `gpu-router cache link`.
+- **Startup quality checks** — non-fatal text speed (`predicted_per_second`) and OpenAI JSON tool-call smoke tests.
+
+---
+
+## Live Benchmark (Free Kaggle `2× Tesla T4`)
+
+Measured end-to-end through `http://127.0.0.1:18100/v1` → Cloudflare Quick Tunnel → Kaggle `2× T4` (`ctx=32768`, `q8_0` KV cache, `llama-server b13710`):
+
+| Test | Model | Measured Result |
+|---|---|---|
+| **Python coding** (`TTLLRUCache` + `RLock` + TTL) | `qwen3-coder-30b` | **78.3 tok/s** decode · **468.6 tok/s** prefill · **ALL tests PASS** |
+| **SSE streaming** | `qwen3-coder-30b` | **0.32s TTFT** |
+| **JSON tool calling** (`edit_file`) | `qwen3-coder-30b` | **1.12s** · valid JSON args · **PASS** |
+| **Reasoning (multilingual)** | `qwen3-coder-30b` | **80.8 tok/s** · correct solution |
+| **Security (ReDoS example + fix)** | `qwen3-coder-30b` | **81.2 tok/s** · zero refusals |
+| **OpenCode CLI** (`opencode run -m gpu-router/uncensored`) | `qwen3-coder-30b` | **`OPENCODE_OK`** |
+| **VRAM usage** (`ctx=32768`) | `qwen3-coder-30b` | GPU0: `10.2 / 15.4 GiB` · GPU1: `9.7 / 15.4 GiB` |
+| **Remote shutdown (`gpu-router down`)** | `qwen3-coder-30b` | **`~1s`** → `KernelWorkerStatus.COMPLETE` |
+
+---
+
+## Verified Uncensored Model Catalog
+
+| Key | Tier | Architecture | VRAM (+ RAM tbl) | Default Ctx | Est. tok/s | Notes |
+|---|---|---|---:|---:|---:|---|
+| **`qwen3-coder-30b` ★** | `kaggle` | MoE 30B / 3B active | `17.3G` | `49152` | `78–81*` | **Live-verified** single file, fast coder, tools OK |
+| `qwen4-35b` ★ | `kaggle` | MoE 35B / 3B active | `19.1G` + `10.7G` | `32768` | `45–75` | Heretic v3 (0 routed experts touched), n-gram table in RAM |
+| `qwen4-35b-hq` | `kaggle` | MoE 35B / 3B active | `23.0G` + `10.7G` | `24576` | `40–65` | Max quality Qwen4-35B-A3B Heretic v3 |
+| `qwen38-27b` | `kaggle` | Dense 27B | `15.4G` | `49152` | `12–16` | Verified multilingual + tool-calling gate (`KL≈0.0085`) |
+| `gemma4-26b` | `kaggle` | MoE 26B / 4B active | `15.7G` | `32768` | `35–55` | Fast MoE with strong prose & scripting |
+| **`qwen38-27b-iq3` ★** | `colab` | Dense 27B (`IQ3_XXS`) | `10.4G` | `16384` | `18–23` | Smartest fit for Colab Free `1× T4` |
+| `qwen3-14b` | `colab` | Dense 14B (`Q4_K_M`) | `8.4G` | `32768` | `22–30` | Most reliable Q4 for JSON tool calls |
+| `deepseek-9b` | `colab` | Dense 9B (`Q6_K`) | `7.0G` | `32768` | `32–48` | Very fast multilingual reasoning + tools |
+| `qwen36-35b-iq2` | `colab` | MoE 35B / 3B (`IQ2_M`) | `10.9G` | `16384` | `45–65` | Fastest MoE on `1× T4` |
+
+*\* Measured live on Kaggle `2× T4`. Other speeds are bandwidth-based T4 estimates.*
+
+---
+
+## Installation
+
+### Prerequisites
+- Python **3.11+** and [`uv`](https://docs.astral.sh/uv/) (recommended) or `pipx`
+- At least one provider CLI:
+  - **Kaggle:** `uv tool install kaggle` (requires phone-verified Kaggle account for free GPU)
+  - **Colab (optional):** `uv tool install google-colab-cli`
+- **SSH client** (only needed for Colab backend — built into Linux, macOS, and Windows 10/11 OpenSSH)
+
+### Install (Linux / macOS / Windows)
+
+```bash
+# Install from GitHub with uv (recommended)
+uv tool install git+https://github.com/ROMAN1089/gpu-router.git
+
+# Install provider CLIs if you don't have them yet
+uv tool install kaggle
+uv tool install google-colab-cli   # optional
+```
+
+Or install from source:
+
+```bash
+git clone https://github.com/ROMAN1089/gpu-router.git
+cd gpu-router
+uv tool install --editable .
+```
+
+> **Linux headless / tiling WM note (niri, Sway, i3, Hyprland):** `google-colab-cli` stores OAuth tokens in the OS keyring (`org.freedesktop.secrets`). If you see `No recommended backend was available`, make sure either `gnome-keyring` or `ksecretd` (KWallet 6) is registered as `org.freedesktop.secrets` on user D-Bus.
+
+---
+
+## Quick Start
+
+```bash
+# 1. Authenticate at least one Kaggle account
+kaggle auth login
+
+# 2. Launch the interactive TUI (or use CLI commands directly)
+gpu-router
+```
+
+In the TUI:
+- **OpenCode** → press `enter` on `Set as default model` (patches OpenCode config safely with a backup!)
+- **Start** → launches the best available backend automatically
+- **Accounts** → view quotas, add multiple Kaggle or Colab accounts, toggle/delete (`x`), switch strategy
+- **?** → built-in keybindings & command reference
+
+---
+
+## CLI Reference
+
+```bash
+# Interface
+gpu-router                                   # Open minimal TUI menu
+gpu-router help                              # Styled command reference
+
+# GPU Lifecycle
+gpu-router up [model] [--provider auto|kaggle|colab|openrouter] [--ctx N]
+gpu-router down [--stop-proxy]               # Instant remote stop via /__control/shutdown
+gpu-router switch <kaggle|colab|openrouter>
+gpu-router status                            # Live status, tok/s, VRAM, idle countdown
+gpu-router quota                             # Parallel quota check across all accounts
+gpu-router models                            # List verified uncensored GGUF models
+gpu-router logs [--proxy] [-n 80]
+
+# Multi-Account Pools (Kaggle + Colab)
+gpu-router account list
+gpu-router account add kaggle work           # Isolated KAGGLE_CONFIG_DIR
+gpu-router account add colab acc2            # Encrypted OS keyring slot
+gpu-router account toggle <name> --on|--off
+gpu-router account remove <name> [-p kaggle|colab]
+gpu-router account strategy <most_remaining|soonest_refresh|priority>
+
+# Private Kaggle Dataset Cache (0s model download)
+gpu-router cache prepare qwen3-coder-30b -o ./kaggle-cache
+kaggle datasets create -p ./kaggle-cache
+gpu-router cache link qwen3-coder-30b <username>/gguf-qwen3-coder-30b
+gpu-router cache list
+
+# OpenCode & Config
+gpu-router opencode init [--set-default]
+gpu-router config show
+gpu-router config set idle_minutes 45
+gpu-router config set default_kaggle_model qwen3-coder-30b
+gpu-router config set require_proxy_auth true
+```
+
+---
+
+## Security Notes
+
+- All Kaggle kernels are pushed with **`is_private: true`**.
+- Every remote server generates a fresh random Bearer token (`sk-kr-...` / `sk-clb-...`) protecting both inference routes and `/__control/shutdown`.
+- Colab multi-account OAuth tokens are stored exclusively in your **OS keyring** (never plaintext files).
+- For extra local hardening, run `gpu-router config set require_proxy_auth true` so even local clients on `127.0.0.1` must present `proxy_api_key` (OpenCode is already configured with it automatically).
+
+---
+
+## Testing
+
+```bash
+python tests/test_router.py
+```
+
+Covers cross-platform `file_lock` concurrency, multi-account Kaggle/Colab selection, `cloudflared` URL rotation parsing, proxy Bearer auth + keep-alive forwarding, TUI latency & navigation, dataset caching staging, and log-stream PID lifecycle.
+
+## License
+
+[MIT](LICENSE) © 2026 [ROMAN1089](https://github.com/ROMAN1089)

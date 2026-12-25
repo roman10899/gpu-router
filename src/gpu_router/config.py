@@ -1,0 +1,242 @@
+"""Persistent configuration, flock-safe runtime state, and Kaggle/Colab account pools."""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Callable, Iterator, Literal
+
+from pydantic import BaseModel, Field
+
+from gpu_router.platform_utils import (
+    default_colab_sessions_path,
+    default_config_dir,
+    default_opencode_config_dir,
+    file_lock,
+    safe_chmod,
+)
+
+CONFIG_DIR = default_config_dir()
+CONFIG_PATH = CONFIG_DIR / "config.json"
+STATE_PATH = CONFIG_DIR / "state.json"
+STATE_LOCK_PATH = CONFIG_DIR / "state.lock"
+KAGGLE_ACCOUNTS_DIR = CONFIG_DIR / "kaggle"
+COLAB_ACCOUNTS_DIR = CONFIG_DIR / "colab"
+LOGS_DIR = CONFIG_DIR / "logs"
+
+
+class KaggleAccount(BaseModel):
+    name: str
+    username: str = ""
+    config_dir: str
+    enabled: bool = True
+    priority: int = 100
+    cooldown_until: float = 0.0
+    last_error: str = ""
+    last_remaining_hours: float | None = None
+    last_total_hours: float | None = None
+    last_refresh_at: str = ""
+
+
+class ColabAccount(BaseModel):
+    name: str
+    email: str = ""
+    session_config: str  # isolated --config sessions.json path
+    keyring_account: str  # encrypted slot name in OS keyring ("gpu-router-colab", <slot>)
+    enabled: bool = True
+    priority: int = 100
+    cooldown_until: float = 0.0
+    last_error: str = ""
+    last_balance_cu: float | None = None
+    last_eligible_gpus: list[str] = Field(default_factory=list)
+
+
+class RouterConfig(BaseModel):
+    proxy_host: str = "127.0.0.1"
+    proxy_port: int = 18100
+    proxy_api_key: str = Field(default_factory=lambda: f"sk-gpurouter-{secrets.token_urlsafe(16)}")
+    require_proxy_auth: bool = False  # set True to enforce Bearer token on local /v1/*
+    virtual_model_name: str = "uncensored"
+    idle_minutes: int = 20
+    max_session_hours: float = 11.5
+    min_kaggle_hours: float = 0.25
+    kaggle_selection_strategy: Literal["most_remaining", "soonest_refresh", "priority"] = "most_remaining"
+    default_kaggle_model: str = "qwen4-35b"
+    default_colab_model: str = "qwen38-27b-iq3"
+    kaggle_kernel_slug: str = "gpu-router-2t4"
+    colab_session_name: str = "gpu-router-t4"
+    backend_order: list[Literal["kaggle", "colab", "openrouter"]] = Field(
+        default_factory=lambda: ["kaggle", "colab", "openrouter"]
+    )
+    openrouter_enabled: bool = True
+    openrouter_model: str = "z-ai/glm-5.3-flash:free"
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    openrouter_api_key_env: str = "OPENROUTER_API_KEY"
+    auto_failover: bool = True
+    auto_rotate_quota: bool = True
+    quota_check_interval_s: int = 180
+    kaggle_dataset_cache: dict[str, str] = Field(default_factory=dict)  # model_key -> owner/dataset-slug
+    kaggle_accounts: list[KaggleAccount] = Field(default_factory=list)
+    colab_accounts: list[ColabAccount] = Field(default_factory=list)
+
+
+class ActiveUpstream(BaseModel):
+    provider: Literal["kaggle", "colab", "openrouter"]
+    account_name: str = ""
+    username: str = ""
+    kernel_id: str = ""
+    model_key: str = ""
+    model_alias: str = ""
+    url: str = ""
+    api_key: str = ""
+    ctx: int = 32768
+    started_at: float = 0.0
+    is_fallback: bool = False
+
+
+class RouterState(BaseModel):
+    proxy_pid: int | None = None
+    active: ActiveUpstream | None = None
+    last_request_at: float = 0.0
+    total_requests: int = 0
+    history: list[dict[str, Any]] = Field(default_factory=list)
+
+
+def ensure_dirs() -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    KAGGLE_ACCOUNTS_DIR.mkdir(parents=True, exist_ok=True)
+    COLAB_ACCOUNTS_DIR.mkdir(parents=True, exist_ok=True)
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+@contextmanager
+def state_lock() -> Iterator[None]:
+    ensure_dirs()
+    with file_lock(STATE_LOCK_PATH):
+        yield
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    safe_chmod(tmp, 0o600)
+    tmp.replace(path)
+
+
+def detect_default_kaggle_username(cfg_dir: Path) -> str:
+    kj = cfg_dir / "kaggle.json"
+    if kj.exists():
+        try:
+            d = json.loads(kj.read_text())
+            if d.get("username"):
+                return str(d["username"]).strip()
+        except Exception:
+            pass
+    return ""
+
+
+def load_config() -> RouterConfig:
+    ensure_dirs()
+    if CONFIG_PATH.exists():
+        raw = json.loads(CONFIG_PATH.read_text())
+        cfg = RouterConfig.model_validate(raw)
+        changed = False
+    else:
+        cfg = RouterConfig()
+        changed = True
+        default_kaggle_dir = Path.home() / ".kaggle"
+        if (default_kaggle_dir / "credentials.json").exists() or (default_kaggle_dir / "kaggle.json").exists():
+            cfg.kaggle_accounts.append(
+                KaggleAccount(
+                    name="default",
+                    username=detect_default_kaggle_username(default_kaggle_dir),
+                    config_dir=str(default_kaggle_dir),
+                    priority=10,
+                )
+            )
+    # Auto-register default Colab entry if absent and colab CLI config dir exists
+    if not cfg.colab_accounts:
+        default_colab_sessions = default_colab_sessions_path()
+        if default_colab_sessions.parent.exists():
+            cfg.colab_accounts.append(
+                ColabAccount(
+                    name="default",
+                    session_config=str(default_colab_sessions),
+                    keyring_account="default",
+                    priority=10,
+                )
+            )
+            changed = True
+    if changed:
+        save_config(cfg)
+    return cfg
+
+
+def save_config(cfg: RouterConfig) -> None:
+    ensure_dirs()
+    _atomic_write_json(CONFIG_PATH, cfg.model_dump())
+
+
+def _read_state_unlocked() -> RouterState:
+    if STATE_PATH.exists():
+        try:
+            return RouterState.model_validate(json.loads(STATE_PATH.read_text()))
+        except Exception:
+            pass
+    return RouterState()
+
+
+def load_state() -> RouterState:
+    ensure_dirs()
+    with state_lock():
+        return _read_state_unlocked()
+
+
+def save_state(state: RouterState) -> None:
+    ensure_dirs()
+    with state_lock():
+        _atomic_write_json(STATE_PATH, state.model_dump())
+
+
+def update_state(fn: Callable[[RouterState], None]) -> RouterState:
+    """Atomically read-modify-write state.json under an exclusive flock."""
+    ensure_dirs()
+    with state_lock():
+        st = _read_state_unlocked()
+        fn(st)
+        _atomic_write_json(STATE_PATH, st.model_dump())
+        return st
+
+
+def find_kaggle_account(cfg: RouterConfig, name: str) -> KaggleAccount | None:
+    return next((a for a in cfg.kaggle_accounts if a.name == name), None)
+
+
+def find_colab_account(cfg: RouterConfig, name: str) -> ColabAccount | None:
+    return next((a for a in cfg.colab_accounts if a.name == name), None)
+
+
+def resolve_openrouter_api_key(cfg: RouterConfig) -> str:
+    env_val = os.environ.get(cfg.openrouter_api_key_env, "").strip()
+    if env_val:
+        return env_val
+    oc_dir = default_opencode_config_dir()
+    for p in (oc_dir / "config.json", oc_dir / "opencode.json"):
+        if p.exists():
+            try:
+                data = json.loads(p.read_text())
+                key = (
+                    data.get("providers", {})
+                    .get("openrouter", {})
+                    .get("options", {})
+                    .get("apiKey", "")
+                )
+                if key and not str(key).startswith("{env:"):
+                    return str(key).strip()
+            except Exception:
+                pass
+    return ""

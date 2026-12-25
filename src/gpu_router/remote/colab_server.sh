@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+# Remote provisioning script for Google Colab Free (1x Tesla T4, ~14.5 GiB VRAM, ~12.7 GiB RAM).
+# Runs llama-server on 127.0.0.1:8091 behind a tiny stdlib control proxy on 127.0.0.1:8090
+# (port 8080 is occupied on Colab) providing:
+#   - Full SSE streaming proxy
+#   - Bearer-protected GET  /__control/status
+#   - Bearer-protected POST /__control/shutdown
+#   - Real automatic idle shutdown after IDLE_MINUTES
+set -euo pipefail
+
+HF_REPO="$1"
+MODEL_FILE="$2"
+MODEL_ALIAS="$3"
+CTX="$4"
+API_KEY="$5"
+IDLE_MINUTES="${6:-20}"
+
+WORKDIR="/content/gpu-router"
+LLAMA_TAG="b13710"
+PUBLIC_PORT="8090"
+LLAMA_PORT="8091"
+mkdir -p "$WORKDIR/llama" "$WORKDIR/models"
+
+echo "[colab] Checking GPU..."
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
+
+DRIVER_MAJOR="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -n1 | cut -d. -f1 | tr -d ' ')"
+LLAMA_BIN="$(find "$WORKDIR/llama" -type f -name llama-server -executable 2>/dev/null | head -n1 || true)"
+
+if [ -z "$LLAMA_BIN" ]; then
+  if [ "${DRIVER_MAJOR:-0}" -ge 570 ]; then
+    echo "[colab] Installing prebuilt llama.cpp ${LLAMA_TAG} (CUDA 12.8)..."
+    curl -fSL -o "$WORKDIR/llama.tgz" "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz"
+    curl -fSL -o "$WORKDIR/cudart.tgz" "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/cudart-llama-${LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz"
+    tar -xzf "$WORKDIR/llama.tgz" -C "$WORKDIR/llama"
+    tar -xzf "$WORKDIR/cudart.tgz" -C "$WORKDIR/llama"
+    rm -f "$WORKDIR/llama.tgz" "$WORKDIR/cudart.tgz"
+    LLAMA_BIN="$(find "$WORKDIR/llama" -type f -name llama-server -executable | head -n1)"
+  else
+    echo "[colab] Driver ${DRIVER_MAJOR} < 570; building llama.cpp for sm_75..."
+    apt-get -qq update && apt-get -qq install -y cmake ninja-build build-essential >/dev/null
+    git clone --depth 1 https://github.com/ggml-org/llama.cpp.git "$WORKDIR/llama.cpp"
+    PATH="/usr/local/cuda/bin:$PATH" cmake -G Ninja -S "$WORKDIR/llama.cpp" -B "$WORKDIR/llama.cpp/build" \
+      -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 \
+      -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+    PATH="/usr/local/cuda/bin:$PATH" cmake --build "$WORKDIR/llama.cpp/build" --target llama-server -j "$(nproc)"
+    LLAMA_BIN="$WORKDIR/llama.cpp/build/bin/llama-server"
+  fi
+fi
+
+MODEL_PATH="$WORKDIR/models/$MODEL_FILE"
+if [ ! -f "$MODEL_PATH" ]; then
+  rm -f "$WORKDIR/models/"*.gguf
+  echo "[colab] Downloading $MODEL_FILE ..."
+  curl -fSL --retry 5 --retry-delay 3 -C - -o "${MODEL_PATH}.part" \
+    "https://huggingface.co/${HF_REPO}/resolve/main/${MODEL_FILE}"
+  mv -f "${MODEL_PATH}.part" "$MODEL_PATH"
+fi
+
+pkill -f "llama-server" 2>/dev/null || true
+pkill -f "colab_control_proxy.py" 2>/dev/null || true
+sleep 1
+
+LIB_PATH="$(find "$WORKDIR/llama" -name '*.so*' -printf '%h\n' 2>/dev/null | sort -u | paste -sd: -)"
+export LD_LIBRARY_PATH="${LIB_PATH}:${LD_LIBRARY_PATH:-}"
+
+FA_FLAG=""
+if "$LLAMA_BIN" --help 2>&1 | grep -q "\[on|off|auto\]"; then
+  FA_FLAG="-fa auto"
+elif "$LLAMA_BIN" --help 2>&1 | grep -q -- "-fa "; then
+  FA_FLAG="-fa on"
+fi
+
+echo "[colab] Starting llama-server on 127.0.0.1:${LLAMA_PORT} (ctx=${CTX}, idle=${IDLE_MINUTES}m)..."
+# shellcheck disable=SC2086
+nohup "$LLAMA_BIN" \
+  -m "$MODEL_PATH" \
+  --alias "$MODEL_ALIAS" \
+  --host 127.0.0.1 \
+  --port "$LLAMA_PORT" \
+  --api-key "$API_KEY" \
+  -ngl 99 \
+  -c "$CTX" \
+  -ctk q8_0 -ctv q8_0 \
+  -b 1024 -ub 256 \
+  $FA_FLAG \
+  --jinja \
+  > "$WORKDIR/llama-server.log" 2>&1 < /dev/null &
+PID=$!
+echo "$PID" > "$WORKDIR/llama.pid"
+
+for i in $(seq 1 120); do
+  if ! kill -0 "$PID" 2>/dev/null; then
+    echo "[colab] llama-server exited early:" >&2
+    tail -n 40 "$WORKDIR/llama-server.log" >&2 || true
+    exit 1
+  fi
+  if curl -sf "http://127.0.0.1:${LLAMA_PORT}/health" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 2
+done
+
+if ! curl -sf "http://127.0.0.1:${LLAMA_PORT}/health" >/dev/null 2>&1; then
+  echo "[colab] Timed out waiting for llama-server:" >&2
+  tail -n 40 "$WORKDIR/llama-server.log" >&2 || true
+  exit 1
+fi
+
+# Start lightweight control + idle-watchdog proxy on 127.0.0.1:8090
+cat > "$WORKDIR/colab_control_proxy.py" <<'PY'
+import http.client, json, os, signal, subprocess, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PUBLIC_PORT, LLAMA_PORT = int(sys.argv[1]), int(sys.argv[2])
+API_KEY, MODEL_ALIAS, CTX, IDLE_MIN, LLAMA_PID = sys.argv[3], sys.argv[4], int(sys.argv[5]), float(sys.argv[6]), int(sys.argv[7])
+
+LOCK = threading.Lock()
+STOP = threading.Event()
+ST = {"started_at": time.time(), "last_req": time.time(), "reqs": 0, "active": 0}
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def _auth(self): return self.headers.get("Authorization", "") == f"Bearer {API_KEY}"
+    def _json(self, code, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+    def _fwd(self):
+        if self.path == "/__control/status" and self.command == "GET":
+            if not self._auth(): return self._json(401, {"error": "unauthorized"})
+            now = time.time()
+            with LOCK:
+                idle_s = max(0.0, now - ST["last_req"])
+                return self._json(200, {
+                    "ok": True, "model": MODEL_ALIAS, "ctx": CTX,
+                    "uptime_s": round(now - ST["started_at"], 1),
+                    "idle_s": round(idle_s, 1),
+                    "idle_remaining_s": round(max(0.0, IDLE_MIN * 60 - idle_s), 1),
+                    "request_count": ST["reqs"], "active_requests": ST["active"],
+                })
+        if self.path == "/__control/shutdown" and self.command == "POST":
+            if not self._auth(): return self._json(401, {"error": "unauthorized"})
+            self._json(200, {"ok": True, "status": "shutting_down"})
+            STOP.set()
+            return
+        is_inf = self.path.startswith(("/v1/chat", "/v1/completions", "/v1/messages"))
+        if is_inf:
+            with LOCK:
+                ST["last_req"] = time.time(); ST["reqs"] += 1; ST["active"] += 1
+        ln = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(ln) if ln > 0 else None
+        hdrs = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "connection", "transfer-encoding", "keep-alive", "content-length")}
+        if body is not None: hdrs["Content-Length"] = str(len(body))
+        conn = http.client.HTTPConnection("127.0.0.1", LLAMA_PORT, timeout=300)
+        try:
+            conn.request(self.command, self.path, body=body, headers=hdrs)
+            resp = conn.getresponse()
+            self.send_response(resp.status, resp.reason)
+            for k, v in resp.getheaders():
+                if k.lower() not in ("transfer-encoding", "connection", "keep-alive"):
+                    self.send_header(k, v)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            while True:
+                ch = resp.read1(8192) if hasattr(resp, "read1") else resp.read(4096)
+                if not ch: break
+                self.wfile.write(ch); self.wfile.flush()
+                if is_inf:
+                    with LOCK: ST["last_req"] = time.time()
+        except BrokenPipeError:
+            pass
+        finally:
+            conn.close()
+            if is_inf:
+                with LOCK: ST["active"] = max(0, ST["active"] - 1)
+    def do_GET(self): self._fwd()
+    def do_POST(self): self._fwd()
+
+srv = ThreadingHTTPServer(("127.0.0.1", PUBLIC_PORT), H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+while not STOP.is_set():
+    time.sleep(5)
+    with LOCK:
+        idle = time.time() - ST["last_req"]
+        act = ST["active"]
+    if act == 0 and IDLE_MIN > 0 and idle >= IDLE_MIN * 60:
+        break
+srv.shutdown()
+try: os.kill(LLAMA_PID, signal.SIGTERM)
+except ProcessLookupError: pass
+PY
+
+nohup python3 "$WORKDIR/colab_control_proxy.py" \
+  "$PUBLIC_PORT" "$LLAMA_PORT" "$API_KEY" "$MODEL_ALIAS" "$CTX" "$IDLE_MINUTES" "$PID" \
+  > "$WORKDIR/control-proxy.log" 2>&1 < /dev/null &
+
+for i in $(seq 1 20); do
+  if curl -sf "http://127.0.0.1:${PUBLIC_PORT}/health" >/dev/null 2>&1; then
+    echo "[colab] READY on 127.0.0.1:${PUBLIC_PORT} (llama=$PID, idle=${IDLE_MINUTES}m)"
+    exit 0
+  fi
+  sleep 0.5
+done
+echo "[colab] Control proxy failed to start" >&2
+tail -n 20 "$WORKDIR/control-proxy.log" >&2 || true
+exit 1

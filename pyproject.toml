@@ -1,0 +1,67 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "gpu-router"
+version = "0.1.0"
+description = "Cross-platform multi-account Kaggle 2xT4 + Colab Free T4 + OpenRouter router for OpenCode"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [{ name = "ROMAN1089" }]
+keywords = [
+    "llm",
+    "kaggle",
+    "google-colab",
+    "opencode",
+    "llama-cpp",
+    "openai-compatible",
+    "proxy",
+    "tui",
+    "uncensored",
+    "abliterated",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = [
+    "typer>=0.12.0",
+    "rich>=13.7.0",
+    "httpx>=0.27.0",
+    "pydantic>=2.7.0",
+    "textual>=1.0.0",
+    "keyring>=25.0.0",
+]
+
+[project.optional-dependencies]
+providers = [
+    "kaggle>=2.0.0",
+    "google-colab-cli>=0.8.0",
+]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/ROMAN1089/gpu-router"
+Repository = "https://github.com/ROMAN1089/gpu-router"
+Issues = "https://github.com/ROMAN1089/gpu-router/issues"
+
+[project.scripts]
+gpu-router = "gpu_router.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gpu_router"]

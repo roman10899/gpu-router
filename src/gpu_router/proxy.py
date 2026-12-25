@@ -1,0 +1,439 @@
+"""
+High-performance persistent local OpenAI-compatible HTTP/SSE proxy for OpenCode.
+
+Optimizations:
+- Shared keep-alive httpx.Client (reuses TCP/TLS pools across rapid tool calls)
+- Exclusive flock via update_state() (eliminates state.json race conditions)
+- In-memory fast request counters synced periodically / atomically
+- Optional Bearer proxy_api_key enforcement (cfg.require_proxy_auth)
+- Background watcher syncing rotated Kaggle cloudflared URLs automatically
+- Automatic OpenRouter :free fallback when GPU upstream is offline or returns 502/503/504
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import httpx
+
+from gpu_router.backends.kaggle_backend import (
+    ensure_kaggle_log_stream,
+    fetch_account_quota,
+    select_best_account,
+    start_kaggle,
+    stop_kaggle_remote,
+    sync_active_kaggle_url,
+)
+from gpu_router.backends.openrouter_backend import build_openrouter_upstream
+from gpu_router.catalog import get_model
+from gpu_router.config import (
+    LOGS_DIR,
+    ActiveUpstream,
+    RouterConfig,
+    find_kaggle_account,
+    load_config,
+    load_state,
+    save_config,
+    update_state,
+)
+from gpu_router.platform_utils import is_pid_alive, spawn_detached_kwargs, terminate_pid
+
+PROXY_LOG = LOGS_DIR / "proxy.log"
+_METRICS_LOCK = threading.Lock()
+_ROTATE_LOCK = threading.Lock()
+_MEM_METRICS = {"total_requests": 0, "last_request_at": 0.0, "dirty": False}
+
+
+def _rewrite_model(body: bytes, target_model: str) -> bytes:
+    if not body or not target_model:
+        return body
+    try:
+        obj = json.loads(body)
+        if isinstance(obj, dict) and "model" in obj:
+            obj["model"] = target_model
+            return json.dumps(obj).encode()
+    except Exception:
+        pass
+    return body
+
+
+def _make_shared_client() -> httpx.Client:
+    return httpx.Client(
+        timeout=httpx.Timeout(300.0, connect=10.0),
+        limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0),
+    )
+
+
+def _start_background_watchers(cfg_ref: dict[str, RouterConfig], stop_evt: threading.Event) -> None:
+    def _metrics_flusher() -> None:
+        while not stop_evt.wait(2.0):
+            with _METRICS_LOCK:
+                if not _MEM_METRICS["dirty"]:
+                    continue
+                add_reqs = _MEM_METRICS["total_requests"]
+                last_at = _MEM_METRICS["last_request_at"]
+                _MEM_METRICS["total_requests"] = 0
+                _MEM_METRICS["dirty"] = False
+
+            def _apply(st):
+                st.total_requests += add_reqs
+                if last_at > st.last_request_at:
+                    st.last_request_at = last_at
+
+            update_state(_apply)
+
+    def _url_rotation_watcher() -> None:
+        while not stop_evt.wait(8.0):
+            st = load_state()
+            active = st.active
+            if not active or active.provider != "kaggle":
+                continue
+            cfg = load_config()
+            acc = find_kaggle_account(cfg, active.account_name)
+            if acc and active.kernel_id:
+                try:
+                    ensure_kaggle_log_stream(acc, active.kernel_id)
+                except Exception:
+                    pass
+            updated = sync_active_kaggle_url(active)
+            if updated is not None:
+                def _swap(s):
+                    if s.active and s.active.kernel_id == active.kernel_id:
+                        s.active = updated
+
+                update_state(_swap)
+                print(f"[proxy] Synced rotated Kaggle URL -> {updated.url}", flush=True)
+
+    def _rotate_kaggle_if_low(cfg: RouterConfig, active: ActiveUpstream) -> bool:
+        """Rotate to next Kaggle account if active account quota fell below min_kaggle_hours."""
+        cur_acc = find_kaggle_account(cfg, active.account_name)
+        if not cur_acc:
+            return False
+        q = fetch_account_quota(cur_acc)
+        if not q.ok or q.remaining_hours >= cfg.min_kaggle_hours:
+            return False
+
+        next_acc, next_q = select_best_account(cfg, exclude_names={cur_acc.name})
+        if next_acc is None:
+            print(f"[proxy] Kaggle '{cur_acc.name}' low ({q.remaining_hours:.2f}h), no backup account with quota.", flush=True)
+            return False
+
+        print(
+            f"[proxy] Auto-rotating Kaggle: '{cur_acc.name}' ({q.remaining_hours:.2f}h) -> "
+            f"'{next_acc.name}' ({next_q.remaining_hours:.2f}h)...",
+            flush=True,
+        )
+        cur_acc.cooldown_until = time.time() + 1800
+        save_config(cfg)
+        stop_kaggle_remote(active)
+        # Drop active temporarily so OpenCode flows via OpenRouter :free during warmup
+        update_state(lambda s: setattr(s, "active", None))
+        try:
+            model_prof = get_model(active.model_key or cfg.default_kaggle_model)
+            new_up = start_kaggle(
+                cfg,
+                next_acc,
+                model_prof,
+                ctx=active.ctx,
+                on_progress=lambda m: print(f"[rotate] {m}", flush=True),
+            )
+            update_state(lambda s: setattr(s, "active", new_up))
+            print(f"[proxy] Rotation complete -> kaggle/{next_acc.name} ({new_up.url})", flush=True)
+            return True
+        except Exception as exc:
+            print(f"[proxy] Rotation failed: {exc}", flush=True)
+            return False
+
+    def _quota_rotation_watcher() -> None:
+        while True:
+            cfg = load_config()
+            interval = max(30, int(cfg.quota_check_interval_s))
+            if stop_evt.wait(interval):
+                return
+            if not cfg.auto_rotate_quota:
+                continue
+            st = load_state()
+            active = st.active
+            if not active or active.provider != "kaggle":
+                continue
+            if not _ROTATE_LOCK.acquire(blocking=False):
+                continue
+            try:
+                _rotate_kaggle_if_low(cfg, active)
+            finally:
+                _ROTATE_LOCK.release()
+
+    threading.Thread(target=_metrics_flusher, daemon=True).start()
+    threading.Thread(target=_url_rotation_watcher, daemon=True).start()
+    threading.Thread(target=_quota_rotation_watcher, daemon=True).start()
+
+
+def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client):
+    class RouterProxyHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args) -> None:
+            return
+
+        def _send_json(self, code: int, obj: dict) -> None:
+            raw = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _check_auth(self, cfg: RouterConfig) -> bool:
+            if not cfg.require_proxy_auth:
+                return True
+            auth = self.headers.get("Authorization", "")
+            return auth == f"Bearer {cfg.proxy_api_key}"
+
+        def _get_target_url(self, upstream: ActiveUpstream, path: str) -> str:
+            base = upstream.url.rstrip("/")
+            if upstream.provider == "openrouter":
+                if path.startswith("/v1/"):
+                    return f"{base}/api{path}"
+                return f"{base}/api/v1{path}"
+            return f"{base}{path}"
+
+        def _handle_meta(self) -> bool:
+            cfg = cfg_ref["cfg"]
+            if self.path == "/health" and self.command == "GET":
+                st = load_state()
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "active": st.active.model_dump(exclude={"api_key"}) if st.active else None,
+                    },
+                )
+                return True
+
+            if self.path == "/__router/status" and self.command == "GET":
+                st = load_state()
+                with _METRICS_LOCK:
+                    pending = _MEM_METRICS["total_requests"]
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "pid": os.getpid(),
+                        "total_requests": st.total_requests + pending,
+                        "last_request_at": max(st.last_request_at, _MEM_METRICS["last_request_at"]),
+                        "active": st.active.model_dump(exclude={"api_key"}) if st.active else None,
+                    },
+                )
+                return True
+
+            if self.path == "/__router/reload" and self.command == "POST":
+                cfg_ref["cfg"] = load_config()
+                self._send_json(200, {"ok": True})
+                return True
+
+            if self.path == "/v1/models" and self.command == "GET":
+                st = load_state()
+                active = st.active
+                self._send_json(
+                    200,
+                    {
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": cfg.virtual_model_name,
+                                "object": "model",
+                                "created": int(time.time()),
+                                "owned_by": f"gpu-router/{active.provider}" if active else "gpu-router/offline",
+                            }
+                        ],
+                    },
+                )
+                return True
+            return False
+
+        def _fallback_headers(self, fb: ActiveUpstream) -> dict[str, str]:
+            return {
+                "Authorization": f"Bearer {fb.api_key}",
+                "Content-Type": self.headers.get("Content-Type", "application/json"),
+                "HTTP-Referer": "https://github.com/gpu-router",
+                "X-Title": "gpu-router",
+            }
+
+        def _proxy_request(self) -> None:
+            if self._handle_meta():
+                return
+
+            cfg = cfg_ref["cfg"]
+            if not self._check_auth(cfg):
+                self._send_json(401, {"error": {"message": "Invalid proxy API key", "type": "unauthorized"}})
+                return
+
+            st = load_state()
+            upstream = st.active or build_openrouter_upstream(cfg)
+            if upstream is None:
+                self._send_json(
+                    503,
+                    {
+                        "error": {
+                            "message": "No active GPU backend. Run: gpu-router",
+                            "type": "router_offline",
+                        }
+                    },
+                )
+                return
+
+            content_len = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(content_len) if content_len > 0 else b""
+            if body and self.command == "POST":
+                body = _rewrite_model(body, upstream.model_alias)
+
+            fwd_headers = {
+                "Authorization": f"Bearer {upstream.api_key}",
+                "Content-Type": self.headers.get("Content-Type", "application/json"),
+            }
+            if upstream.provider == "openrouter":
+                fwd_headers = self._fallback_headers(upstream)
+
+            url = self._get_target_url(upstream, self.path)
+            with _METRICS_LOCK:
+                _MEM_METRICS["total_requests"] += 1
+                _MEM_METRICS["last_request_at"] = time.time()
+                _MEM_METRICS["dirty"] = True
+
+            try:
+                with shared_client.stream(self.command, url, content=body or None, headers=fwd_headers) as resp:
+                    if resp.status_code in (502, 503, 504) and upstream.provider != "openrouter" and cfg.auto_failover:
+                        fb = build_openrouter_upstream(cfg)
+                        if fb is not None:
+                            fb_body = _rewrite_model(body, fb.model_alias)
+                            with shared_client.stream(
+                                self.command,
+                                self._get_target_url(fb, self.path),
+                                content=fb_body or None,
+                                headers=self._fallback_headers(fb),
+                            ) as fb_resp:
+                                self._stream_back(fb_resp)
+                                return
+                    self._stream_back(resp)
+            except httpx.HTTPError as exc:
+                if upstream.provider != "openrouter" and cfg.auto_failover:
+                    fb = build_openrouter_upstream(cfg)
+                    if fb is not None:
+                        try:
+                            fb_body = _rewrite_model(body, fb.model_alias)
+                            with shared_client.stream(
+                                self.command,
+                                self._get_target_url(fb, self.path),
+                                content=fb_body or None,
+                                headers=self._fallback_headers(fb),
+                            ) as fb_resp:
+                                self._stream_back(fb_resp)
+                                return
+                        except Exception:
+                            pass
+                self._send_json(
+                    502,
+                    {"error": {"message": f"Upstream error ({upstream.provider}): {exc}", "type": "upstream_error"}},
+                )
+
+        def _stream_back(self, resp: httpx.Response) -> None:
+            self.send_response(resp.status_code)
+            ctype = resp.headers.get("content-type", "application/json")
+            self.send_header("Content-Type", ctype)
+            if "text/event-stream" in ctype.lower():
+                self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                for chunk in resp.iter_bytes():
+                    if chunk:
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+            except BrokenPipeError:
+                pass
+
+        def do_GET(self) -> None:
+            self._proxy_request()
+
+        def do_POST(self) -> None:
+            self._proxy_request()
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self.end_headers()
+
+    return RouterProxyHandler
+
+
+def run_proxy_forever() -> None:
+    cfg = load_config()
+    cfg_ref = {"cfg": cfg}
+    shared_client = _make_shared_client()
+    stop_evt = threading.Event()
+    _start_background_watchers(cfg_ref, stop_evt)
+
+    httpd = ThreadingHTTPServer((cfg.proxy_host, cfg.proxy_port), _make_handler(cfg_ref, shared_client))
+    update_state(lambda s: setattr(s, "proxy_pid", os.getpid()))
+
+    def _stop(*_args):
+        stop_evt.set()
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    print(f"[proxy] Listening on http://{cfg.proxy_host}:{cfg.proxy_port}/v1 (pid={os.getpid()})", flush=True)
+    try:
+        httpd.serve_forever()
+    finally:
+        stop_evt.set()
+        shared_client.close()
+        def _clear(s):
+            if s.proxy_pid == os.getpid():
+                s.proxy_pid = None
+        update_state(_clear)
+
+
+def is_proxy_running(cfg: RouterConfig) -> bool:
+    try:
+        r = httpx.get(f"http://{cfg.proxy_host}:{cfg.proxy_port}/health", timeout=0.6)
+        return r.status_code == 200
+    except Exception:
+        return False
+
+
+def ensure_proxy_running(cfg: RouterConfig) -> bool:
+    if is_proxy_running(cfg):
+        return True
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    log_fh = open(PROXY_LOG, "a", encoding="utf-8")
+    subprocess.Popen(
+        [sys.executable, "-m", "gpu_router", "proxy-serve"],
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        **spawn_detached_kwargs(),
+    )
+    log_fh.close()
+    for _ in range(25):
+        if is_proxy_running(cfg):
+            return True
+        time.sleep(0.15)
+    return False
+
+
+def stop_proxy(cfg: RouterConfig) -> bool:
+    st = load_state()
+    if st.proxy_pid:
+        terminate_pid(st.proxy_pid)
+        for _ in range(15):
+            if not is_pid_alive(st.proxy_pid):
+                return True
+            time.sleep(0.1)
+    return not is_proxy_running(cfg)
