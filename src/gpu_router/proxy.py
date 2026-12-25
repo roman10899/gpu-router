@@ -24,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import httpx
 
 from gpu_router.backends.kaggle_backend import (
+    StartCancelled,
     ensure_kaggle_log_stream,
     fetch_account_quota,
     select_best_account,
@@ -48,7 +49,79 @@ from gpu_router.platform_utils import is_pid_alive, spawn_detached_kwargs, termi
 PROXY_LOG = LOGS_DIR / "proxy.log"
 _METRICS_LOCK = threading.Lock()
 _ROTATE_LOCK = threading.Lock()
+_ROTATE_CANCEL = threading.Event()
+_ROTATING = threading.Event()
 _MEM_METRICS = {"total_requests": 0, "last_request_at": 0.0, "dirty": False}
+
+
+def _rotate_kaggle_if_low(
+    cfg: RouterConfig,
+    active: ActiveUpstream,
+    cancel_evt: threading.Event | None = None,
+    rotating_evt: threading.Event | None = None,
+) -> bool:
+    """Rotate to next Kaggle account if active account quota fell below min_kaggle_hours."""
+    c_evt = cancel_evt if cancel_evt is not None else _ROTATE_CANCEL
+    r_evt = rotating_evt if rotating_evt is not None else _ROTATING
+    if c_evt.is_set():
+        return False
+
+    cur_acc = find_kaggle_account(cfg, active.account_name)
+    if not cur_acc:
+        return False
+    q = fetch_account_quota(cur_acc)
+    if not q.ok or q.remaining_hours >= cfg.min_kaggle_hours:
+        return False
+
+    next_acc, next_q = select_best_account(cfg, exclude_names={cur_acc.name})
+    if next_acc is None:
+        print(f"[proxy] Kaggle '{cur_acc.name}' low ({q.remaining_hours:.2f}h), no backup account with quota.", flush=True)
+        return False
+
+    if c_evt.is_set():
+        print("[proxy] Rotation cancelled before stopping active kernel.", flush=True)
+        return False
+
+    print(
+        f"[proxy] Auto-rotating Kaggle: '{cur_acc.name}' ({q.remaining_hours:.2f}h) -> "
+        f"'{next_acc.name}' ({next_q.remaining_hours:.2f}h)...",
+        flush=True,
+    )
+    r_evt.set()
+    try:
+        cur_acc.cooldown_until = time.time() + 1800
+        save_config(cfg)
+        stop_kaggle_remote(active)
+        # Drop active temporarily so OpenCode flows via OpenRouter :free during warmup
+        update_state(lambda s: setattr(s, "active", None))
+        if c_evt.is_set():
+            print("[proxy] Rotation cancelled before launching backup kernel.", flush=True)
+            return False
+
+        model_prof = get_model(active.model_key or cfg.default_kaggle_model)
+        new_up = start_kaggle(
+            cfg,
+            next_acc,
+            model_prof,
+            ctx=active.ctx,
+            on_progress=lambda m: print(f"[rotate] {m}", flush=True),
+            cancel_event=c_evt,
+        )
+        if c_evt.is_set():
+            print("[proxy] Rotation cancelled after backup kernel started; shutting it down.", flush=True)
+            stop_kaggle_remote(new_up)
+            return False
+        update_state(lambda s: setattr(s, "active", new_up))
+        print(f"[proxy] Rotation complete -> kaggle/{next_acc.name} ({new_up.url})", flush=True)
+        return True
+    except StartCancelled as exc:
+        print(f"[proxy] Rotation cancelled: {exc}", flush=True)
+        return False
+    except Exception as exc:
+        print(f"[proxy] Rotation failed: {exc}", flush=True)
+        return False
+    finally:
+        r_evt.clear()
 
 
 def _rewrite_model(body: bytes, target_model: str) -> bytes:
@@ -111,53 +184,14 @@ def _start_background_watchers(cfg_ref: dict[str, RouterConfig], stop_evt: threa
                 update_state(_swap)
                 print(f"[proxy] Synced rotated Kaggle URL -> {updated.url}", flush=True)
 
-    def _rotate_kaggle_if_low(cfg: RouterConfig, active: ActiveUpstream) -> bool:
-        """Rotate to next Kaggle account if active account quota fell below min_kaggle_hours."""
-        cur_acc = find_kaggle_account(cfg, active.account_name)
-        if not cur_acc:
-            return False
-        q = fetch_account_quota(cur_acc)
-        if not q.ok or q.remaining_hours >= cfg.min_kaggle_hours:
-            return False
-
-        next_acc, next_q = select_best_account(cfg, exclude_names={cur_acc.name})
-        if next_acc is None:
-            print(f"[proxy] Kaggle '{cur_acc.name}' low ({q.remaining_hours:.2f}h), no backup account with quota.", flush=True)
-            return False
-
-        print(
-            f"[proxy] Auto-rotating Kaggle: '{cur_acc.name}' ({q.remaining_hours:.2f}h) -> "
-            f"'{next_acc.name}' ({next_q.remaining_hours:.2f}h)...",
-            flush=True,
-        )
-        cur_acc.cooldown_until = time.time() + 1800
-        save_config(cfg)
-        stop_kaggle_remote(active)
-        # Drop active temporarily so OpenCode flows via OpenRouter :free during warmup
-        update_state(lambda s: setattr(s, "active", None))
-        try:
-            model_prof = get_model(active.model_key or cfg.default_kaggle_model)
-            new_up = start_kaggle(
-                cfg,
-                next_acc,
-                model_prof,
-                ctx=active.ctx,
-                on_progress=lambda m: print(f"[rotate] {m}", flush=True),
-            )
-            update_state(lambda s: setattr(s, "active", new_up))
-            print(f"[proxy] Rotation complete -> kaggle/{next_acc.name} ({new_up.url})", flush=True)
-            return True
-        except Exception as exc:
-            print(f"[proxy] Rotation failed: {exc}", flush=True)
-            return False
-
     def _quota_rotation_watcher() -> None:
         while True:
             cfg = load_config()
             interval = max(30, int(cfg.quota_check_interval_s))
             if stop_evt.wait(interval):
+                _ROTATE_CANCEL.set()
                 return
-            if not cfg.auto_rotate_quota:
+            if not cfg.auto_rotate_quota or _ROTATE_CANCEL.is_set():
                 continue
             st = load_state()
             active = st.active
@@ -166,7 +200,7 @@ def _start_background_watchers(cfg_ref: dict[str, RouterConfig], stop_evt: threa
             if not _ROTATE_LOCK.acquire(blocking=False):
                 continue
             try:
-                _rotate_kaggle_if_low(cfg, active)
+                _rotate_kaggle_if_low(cfg, active, cancel_evt=_ROTATE_CANCEL, rotating_evt=_ROTATING)
             finally:
                 _ROTATE_LOCK.release()
 
@@ -187,8 +221,13 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            self.close_connection = True
             self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def _check_auth(self, cfg: RouterConfig) -> bool:
             if not cfg.require_proxy_auth:
@@ -226,6 +265,8 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
                     {
                         "ok": True,
                         "pid": os.getpid(),
+                        "rotating": _ROTATING.is_set(),
+                        "rotation_cancelled": _ROTATE_CANCEL.is_set(),
                         "total_requests": st.total_requests + pending,
                         "last_request_at": max(st.last_request_at, _MEM_METRICS["last_request_at"]),
                         "active": st.active.model_dump(exclude={"api_key"}) if st.active else None,
@@ -235,6 +276,18 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
 
             if self.path == "/__router/reload" and self.command == "POST":
                 cfg_ref["cfg"] = load_config()
+                self._send_json(200, {"ok": True})
+                return True
+
+            if self.path == "/__router/cancel-rotate" and self.command == "POST":
+                was_rotating = _ROTATING.is_set()
+                _ROTATE_CANCEL.set()
+                print(f"[proxy] Rotation cancel requested (was_rotating={was_rotating}).", flush=True)
+                self._send_json(200, {"ok": True, "was_rotating": was_rotating})
+                return True
+
+            if self.path == "/__router/reset-rotate" and self.command == "POST":
+                _ROTATE_CANCEL.clear()
                 self._send_json(200, {"ok": True})
                 return True
 
@@ -350,13 +403,14 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
             if "text/event-stream" in ctype.lower():
                 self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
+            self.close_connection = True
             self.end_headers()
             try:
                 for chunk in resp.iter_bytes():
                     if chunk:
                         self.wfile.write(chunk)
                         self.wfile.flush()
-            except BrokenPipeError:
+            except (BrokenPipeError, ConnectionResetError):
                 pass
 
         def do_GET(self) -> None:
@@ -383,6 +437,7 @@ def run_proxy_forever() -> None:
     update_state(lambda s: setattr(s, "proxy_pid", os.getpid()))
 
     def _stop(*_args):
+        _ROTATE_CANCEL.set()
         stop_evt.set()
         threading.Thread(target=httpd.shutdown, daemon=True).start()
 
@@ -426,6 +481,34 @@ def ensure_proxy_running(cfg: RouterConfig) -> bool:
             return True
         time.sleep(0.15)
     return False
+
+
+def cancel_rotation(cfg: RouterConfig) -> bool:
+    """Signal the local proxy to cancel any in-progress quota auto-rotation.
+
+    Returns True if a rotation was actively in progress when cancelled.
+    """
+    try:
+        r = httpx.post(
+            f"http://{cfg.proxy_host}:{cfg.proxy_port}/__router/cancel-rotate",
+            timeout=2.0,
+        )
+        if r.status_code == 200:
+            return bool(r.json().get("was_rotating", False))
+    except Exception:
+        pass
+    return False
+
+
+def reset_rotation_cancel(cfg: RouterConfig) -> None:
+    """Clear the rotation cancel flag on the local proxy after starting a fresh session."""
+    try:
+        httpx.post(
+            f"http://{cfg.proxy_host}:{cfg.proxy_port}/__router/reset-rotate",
+            timeout=1.5,
+        )
+    except Exception:
+        pass
 
 
 def stop_proxy(cfg: RouterConfig) -> bool:

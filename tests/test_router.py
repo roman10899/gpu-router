@@ -22,13 +22,16 @@ from gpu_router.config import (
     ColabAccount,
     KaggleAccount,
     RouterConfig,
+    cache_key_for,
+    get_cached_dataset,
     load_config,
     load_state,
+    parse_cache_key,
     save_state,
     update_state,
 )
 from gpu_router.opencode import get_opencode_status, register_opencode_provider, unset_opencode_default
-from gpu_router.proxy import _make_handler, _make_shared_client
+from gpu_router.proxy import _make_handler, _make_shared_client, _rotate_kaggle_if_low
 from gpu_router.tui import AccountsScreen, GpuRouterApp, LogsScreen, ModelsScreen
 
 
@@ -93,6 +96,7 @@ def test_proxy_auth_and_keepalive() -> None:
     seen = {"hits": 0}
 
     class MockUp(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
         def log_message(self, *a): pass
         def do_POST(self):
             seen["hits"] += 1
@@ -102,8 +106,12 @@ def test_proxy_auth_and_keepalive() -> None:
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(out)))
+            self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(out)
+            try:
+                self.wfile.write(out)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
     up = ThreadingHTTPServer(("127.0.0.1", 0), MockUp)
     up_port = up.server_address[1]
@@ -204,6 +212,100 @@ def test_persistent_stream_pid_cleanup() -> None:
     print("PASS: Persistent Kaggle log stream PID lifecycle & cleanup")
 
 
+def test_dataset_cache_account_scoping() -> None:
+    cfg = RouterConfig(
+        kaggle_accounts=[
+            KaggleAccount(name="primary", username="alice", config_dir="/tmp/a"),
+            KaggleAccount(name="backup", username="bob", config_dir="/tmp/b"),
+        ],
+        kaggle_dataset_cache={
+            cache_key_for("primary", "qwen3-coder-30b"): "alice/gguf-qwen3-coder-30b",
+            "qwen4-35b": "alice/gguf-qwen4-35b",  # legacy unscoped entry
+        },
+    )
+    # Explicit scoped key resolves only for matching account
+    assert get_cached_dataset(cfg, "primary", "qwen3-coder-30b", username="alice") == "alice/gguf-qwen3-coder-30b"
+    assert get_cached_dataset(cfg, "backup", "qwen3-coder-30b", username="bob") is None
+    # Legacy unscoped key resolves only when dataset owner matches username
+    assert get_cached_dataset(cfg, "primary", "qwen4-35b", username="alice") == "alice/gguf-qwen4-35b"
+    assert get_cached_dataset(cfg, "backup", "qwen4-35b", username="bob") is None
+    assert parse_cache_key("primary:qwen3-coder-30b") == ("primary", "qwen3-coder-30b")
+    assert parse_cache_key("qwen4-35b") == (None, "qwen4-35b")
+    print("PASS: Per-account Kaggle Dataset cache scoping & legacy owner check")
+
+
+def test_rotation_cancellation() -> None:
+    from gpu_router.backends.kaggle_backend import StartCancelled
+
+    cfg = RouterConfig(
+        kaggle_accounts=[
+            KaggleAccount(name="a1", username="u1", config_dir="/tmp/a1"),
+            KaggleAccount(name="a2", username="u2", config_dir="/tmp/a2"),
+        ],
+        min_kaggle_hours=0.5,
+    )
+    active = ActiveUpstream(
+        provider="kaggle", account_name="a1", username="u1",
+        kernel_id="u1/gpu-router-2t4", model_key="qwen3-coder-30b",
+        model_alias="qwen3-coder", url="http://127.0.0.1:9", api_key="k",
+        ctx=32768, started_at=time.time(),
+    )
+    cancel_evt = threading.Event()
+    rotating_evt = threading.Event()
+
+    # Case 1: cancel flag already set before rotation starts -> neither stop nor start called
+    cancel_evt.set()
+    with (
+        patch("gpu_router.proxy.stop_kaggle_remote") as m_stop,
+        patch("gpu_router.proxy.start_kaggle") as m_start,
+    ):
+        assert _rotate_kaggle_if_low(cfg, active, cancel_evt=cancel_evt, rotating_evt=rotating_evt) is False
+        m_stop.assert_not_called()
+        m_start.assert_not_called()
+        assert not rotating_evt.is_set()
+
+    # Case 2: cancel flag set during start_kaggle -> StartCancelled caught, flag cleared, returns False
+    cancel_evt.clear()
+    orig = load_state()
+    try:
+        low_q = QuotaInfo("kaggle", "a1", "u1", 29.9, 0.1, 30.0, "2026-12-26T00:00:00Z", ok=True)
+        high_q = QuotaInfo("kaggle", "a2", "u2", 2.0, 28.0, 30.0, "2026-12-30T00:00:00Z", ok=True)
+        with (
+            patch("gpu_router.proxy.fetch_account_quota", return_value=low_q),
+            patch("gpu_router.proxy.select_best_account", return_value=(cfg.kaggle_accounts[1], high_q)),
+            patch("gpu_router.proxy.save_config"),
+            patch("gpu_router.proxy.stop_kaggle_remote") as m_stop,
+            patch("gpu_router.proxy.start_kaggle", side_effect=StartCancelled("aborted")) as m_start,
+        ):
+            res = _rotate_kaggle_if_low(cfg, active, cancel_evt=cancel_evt, rotating_evt=rotating_evt)
+            assert res is False
+            m_stop.assert_called_once()
+            m_start.assert_called_once()
+            assert m_start.call_args.kwargs.get("cancel_event") is cancel_evt
+            assert not rotating_evt.is_set()
+    finally:
+        save_state(orig)
+
+    # Case 3: HTTP endpoints /__router/cancel-rotate and /__router/reset-rotate respond cleanly
+    client = _make_shared_client()
+    px = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler({"cfg": cfg}, client))
+    px_port = px.server_address[1]
+    threading.Thread(target=px.serve_forever, daemon=True).start()
+    try:
+        rc = httpx.post(f"http://127.0.0.1:{px_port}/__router/cancel-rotate")
+        assert rc.status_code == 200 and rc.json()["ok"] is True
+        rs = httpx.get(f"http://127.0.0.1:{px_port}/__router/status")
+        assert rs.status_code == 200 and rs.json()["rotation_cancelled"] is True
+        rr = httpx.post(f"http://127.0.0.1:{px_port}/__router/reset-rotate")
+        assert rr.status_code == 200 and rr.json()["ok"] is True
+        rs2 = httpx.get(f"http://127.0.0.1:{px_port}/__router/status")
+        assert rs2.json()["rotation_cancelled"] is False
+    finally:
+        px.shutdown()
+        client.close()
+    print("PASS: Mid-session quota rotation cancellation & HTTP endpoints")
+
+
 if __name__ == "__main__":
     test_flock_concurrent_updates()
     test_kaggle_and_colab_account_pools()
@@ -211,5 +313,7 @@ if __name__ == "__main__":
     test_proxy_auth_and_keepalive()
     test_tui_speed_and_screens()
     test_dataset_cache_staging_and_lookup()
+    test_dataset_cache_account_scoping()
+    test_rotation_cancellation()
     test_persistent_stream_pid_cleanup()
-    print("\nALL 7 TESTS PASSED!")
+    print("\nALL 9 TESTS PASSED!")

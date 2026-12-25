@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -17,10 +18,14 @@ import httpx
 
 from gpu_router.backends import QuotaInfo
 from gpu_router.catalog import ModelProfile
-from gpu_router.config import ActiveUpstream, KaggleAccount, RouterConfig, LOGS_DIR, save_config
+from gpu_router.config import ActiveUpstream, KaggleAccount, RouterConfig, LOGS_DIR, get_cached_dataset, save_config
 from gpu_router.platform_utils import find_cli, is_pid_alive, spawn_detached_kwargs, terminate_pid
 
 REMOTE_SCRIPT_PATH = Path(__file__).resolve().parent.parent / "remote" / "kaggle_server.py"
+
+
+class StartCancelled(RuntimeError):
+    """Raised when Kaggle kernel startup or quota rotation is cancelled by the user."""
 
 
 def _kaggle_bin() -> str:
@@ -267,14 +272,18 @@ def start_kaggle(
     ctx: int | None = None,
     timeout_s: int = 900,
     on_progress: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> ActiveUpstream:
     ctx_val = ctx or model.default_ctx
     username = get_account_username(account)
     if not username:
         raise RuntimeError(f"Could not determine username for Kaggle account '{account.name}'")
 
+    if cancel_event and cancel_event.is_set():
+        raise StartCancelled(f"Cancelled before pushing Kaggle kernel for '{account.name}'.")
+
     dataset_sources: list[str] = []
-    cached_ds = (cfg.kaggle_dataset_cache or {}).get(model.key)
+    cached_ds = get_cached_dataset(cfg, account.name, model.key, username=username)
     if cached_ds:
         dataset_sources.append(cached_ds)
 
@@ -304,6 +313,12 @@ def start_kaggle(
         if push.returncode != 0:
             raise RuntimeError(f"kaggle kernels push failed:\n{push.stderr or push.stdout}")
 
+    if cancel_event and cancel_event.is_set():
+        raise StartCancelled(
+            f"Cancelled after pushing {kernel_id} (remote idle auto-stop remains active; "
+            f"to stop earlier open https://www.kaggle.com/code/{kernel_id})."
+        )
+
     stop_kaggle_log_stream(account.name)
     log_file = LOGS_DIR / f"kaggle-{account.name}.log"
     log_file.write_text("")
@@ -314,12 +329,33 @@ def start_kaggle(
     keep_stream = False
     try:
         while time.time() - t0 < timeout_s:
+            if cancel_event and cancel_event.is_set():
+                ready_payload = parse_latest_ready_from_log(log_file)
+                if ready_payload and ready_payload.get("url") and ready_payload.get("api_key"):
+                    stop_kaggle_remote(
+                        ActiveUpstream(
+                            provider="kaggle",
+                            account_name=account.name,
+                            username=username,
+                            kernel_id=kernel_id,
+                            model_key=model.key,
+                            model_alias=str(ready_payload.get("model", model.alias)),
+                            url=str(ready_payload["url"]).rstrip("/"),
+                            api_key=str(ready_payload["api_key"]),
+                            ctx=int(ready_payload.get("ctx", ctx_val)),
+                        )
+                    )
+                    raise StartCancelled(f"Cancelled startup of {kernel_id}; remote shutdown sent.")
+                raise StartCancelled(
+                    f"Cancelled startup of {kernel_id} before tunnel became ready "
+                    f"(remote idle auto-stop remains active; cancel manually at https://www.kaggle.com/code/{kernel_id})."
+                )
+
             txt = log_file.read_text(errors="replace")
             m = re.search(r"=== GPU_ROUTER_READY ===\s*(\{.*?\})\s*=== END_GPU_ROUTER_READY ===", txt, re.S)
             if m:
                 payload = json.loads(m.group(1))
-                keep_stream = True  # Keep live log stream running so URL rotations sync automatically!
-                return ActiveUpstream(
+                upstream = ActiveUpstream(
                     provider="kaggle",
                     account_name=account.name,
                     username=username,
@@ -332,6 +368,11 @@ def start_kaggle(
                     started_at=time.time(),
                     is_fallback=False,
                 )
+                if cancel_event and cancel_event.is_set():
+                    stop_kaggle_remote(upstream)
+                    raise StartCancelled(f"Cancelled startup of {kernel_id}; remote shutdown sent.")
+                keep_stream = True  # Keep live log stream running so URL rotations sync automatically!
+                return upstream
 
             # Fail fast if the remote script crashed before printing GPU_ROUTER_READY
             if "Traceback (most recent call last):" in txt or "[NbConvertApp] Writing" in txt:
@@ -365,7 +406,10 @@ def start_kaggle(
                 last_line = lines[-1]
                 if on_progress:
                     on_progress(last_line[:110])
-            time.sleep(3)
+            if cancel_event:
+                cancel_event.wait(3)
+            else:
+                time.sleep(3)
 
         tail = "\n".join(log_file.read_text(errors="replace").splitlines()[-30:])
         raise TimeoutError(f"Kaggle kernel {kernel_id} timed out after {timeout_s}s:\n{tail}")

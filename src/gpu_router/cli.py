@@ -41,10 +41,12 @@ from gpu_router.config import (
     LOGS_DIR,
     KaggleAccount,
     RouterConfig,
+    cache_key_for,
     find_colab_account,
     find_kaggle_account,
     load_config,
     load_state,
+    parse_cache_key,
     resolve_openrouter_api_key,
     save_config,
     update_state,
@@ -53,8 +55,10 @@ from gpu_router.opencode import register_opencode_provider, sync_opencode_contex
 from gpu_router.platform_utils import find_cli, safe_chmod
 from gpu_router.proxy import (
     PROXY_LOG,
+    cancel_rotation,
     ensure_proxy_running,
     is_proxy_running,
+    reset_rotation_cancel,
     run_proxy_forever,
     stop_proxy,
 )
@@ -101,9 +105,14 @@ def _fmt_duration(seconds: float) -> str:
 
 
 def _stop_active_backend(cfg: RouterConfig, quiet: bool = False) -> None:
+    was_rotating = cancel_rotation(cfg)
+    if was_rotating and not quiet:
+        console.print("[yellow]Cancelled in-progress quota auto-rotation.[/yellow]")
     st = load_state()
     active = st.active
     if active is None:
+        if not quiet and not was_rotating:
+            console.print("[dim]No active remote GPU session.[/dim]")
         return
     if active.provider == "kaggle":
         if not quiet:
@@ -138,6 +147,7 @@ def _activate_upstream(upstream) -> None:
         st.history = st.history[-50:]
 
     update_state(_apply)
+    reset_rotation_cancel(load_config())
     sync_opencode_context_if_registered(load_config(), upstream.ctx)
 
 
@@ -201,9 +211,9 @@ def help_cmd() -> None:
     body.append("  gpu-router account strategy <most_remaining|soonest_refresh|priority>\n\n")
 
     body.append("Private Kaggle Dataset Cache (0s download)\n", style="bold #fab283")
-    body.append("  gpu-router cache prepare <model> -o ./dir\n")
-    body.append("  gpu-router cache link <model> <owner/dataset-slug>\n")
-    body.append("  gpu-router cache list / remove <model>\n\n")
+    body.append("  gpu-router cache prepare <model> -o ./dir [--account <name>]\n")
+    body.append("  gpu-router cache link <model> <owner/slug> [--account <name>]\n")
+    body.append("  gpu-router cache list / remove <model> [--account <name>]\n\n")
 
     body.append("OpenCode & Config\n", style="bold #fab283")
     body.append("  gpu-router opencode init [--set-default]\n")
@@ -704,13 +714,15 @@ def cache_list() -> None:
     """List linked private Kaggle Datasets used for zero-download model starts."""
     cfg = load_config()
     if not cfg.kaggle_dataset_cache:
-        console.print("[dim]No dataset caches linked. Example: gpu-router cache link qwen4-35b user/qwen4-35b-gguf[/dim]")
+        console.print("[dim]No dataset caches linked. Example: gpu-router cache link qwen3-coder-30b user/gguf-qwen3-coder-30b --account default[/dim]")
         return
     tbl = Table(title="Linked Kaggle Dataset Caches")
+    tbl.add_column("Account", style="magenta", no_wrap=True)
     tbl.add_column("Model Key", style="bold cyan", no_wrap=True)
     tbl.add_column("Dataset (owner/slug)", style="green")
-    for k, v in cfg.kaggle_dataset_cache.items():
-        tbl.add_row(k, v)
+    for k, v in sorted(cfg.kaggle_dataset_cache.items()):
+        acc_name, model_key = parse_cache_key(k)
+        tbl.add_row(acc_name or "owner-match", model_key, v)
     console.print(tbl)
 
 
@@ -718,6 +730,7 @@ def cache_list() -> None:
 def cache_link(
     model_key: str = typer.Argument(..., help="Model key from `gpu-router models`."),
     dataset_ref: str = typer.Argument(..., help="Private Kaggle Dataset slug: owner/dataset-slug"),
+    account: Optional[str] = typer.Option(None, "--account", "-a", help="Kaggle account name to scope this cache to."),
 ) -> None:
     """Link a private Kaggle Dataset so `server.py` mounts weights from /kaggle/input/ (0s download)."""
     get_model(model_key)
@@ -725,21 +738,64 @@ def cache_link(
         console.print("[red]Expected format: owner/dataset-slug[/red]")
         raise typer.Exit(1)
     cfg = load_config()
-    cfg.kaggle_dataset_cache[model_key] = dataset_ref
+    scoped_account = account
+    if scoped_account:
+        if not find_kaggle_account(cfg, scoped_account):
+            console.print(f"[red]Kaggle account '{scoped_account}' not found.[/red]")
+            raise typer.Exit(1)
+    else:
+        owner = dataset_ref.split("/", 1)[0].strip().lower()
+        matched = next((a for a in cfg.kaggle_accounts if a.username and a.username.strip().lower() == owner), None)
+        if matched:
+            scoped_account = matched.name
+
+    store_key = cache_key_for(scoped_account, model_key) if scoped_account else model_key
+    cfg.kaggle_dataset_cache[store_key] = dataset_ref
     save_config(cfg)
-    console.print(f"[green]✓ {model_key} → {dataset_ref} (attached via dataset_sources)[/green]")
+    if scoped_account:
+        console.print(f"[green]✓ [{scoped_account}] {model_key} → {dataset_ref} (scoped to account '{scoped_account}')[/green]")
+    else:
+        console.print(
+            f"[green]✓ {model_key} → {dataset_ref}[/green] "
+            "[dim](owner-matched only; pass --account <name> to scope explicitly)[/dim]"
+        )
 
 
 @cache_app.command("remove")
-def cache_remove(model_key: str = typer.Argument(...)) -> None:
-    """Unlink a cached Kaggle Dataset for a model."""
+def cache_remove(
+    model_key: str = typer.Argument(...),
+    account: Optional[str] = typer.Option(None, "--account", "-a", help="Kaggle account name for a scoped cache entry."),
+) -> None:
+    """Unlink a cached Kaggle Dataset for a model (optionally scoped to an account)."""
     cfg = load_config()
-    if model_key not in cfg.kaggle_dataset_cache:
-        console.print(f"[yellow]No cache linked for '{model_key}'.[/yellow]")
+    if account:
+        store_key = cache_key_for(account, model_key)
+        if store_key not in cfg.kaggle_dataset_cache:
+            console.print(f"[yellow]No cache linked for '{model_key}' on account '{account}'.[/yellow]")
+            return
+        del cfg.kaggle_dataset_cache[store_key]
+        save_config(cfg)
+        console.print(f"[green]✓ Cache unlinked for [{account}] '{model_key}'.[/green]")
         return
-    del cfg.kaggle_dataset_cache[model_key]
-    save_config(cfg)
-    console.print(f"[green]✓ Cache unlinked for '{model_key}'.[/green]")
+
+    if model_key in cfg.kaggle_dataset_cache:
+        del cfg.kaggle_dataset_cache[model_key]
+        save_config(cfg)
+        console.print(f"[green]✓ Cache unlinked for '{model_key}'.[/green]")
+        return
+
+    matches = [k for k in cfg.kaggle_dataset_cache if parse_cache_key(k)[1] == model_key]
+    if len(matches) == 1:
+        del cfg.kaggle_dataset_cache[matches[0]]
+        save_config(cfg)
+        acc_name, _ = parse_cache_key(matches[0])
+        console.print(f"[green]✓ Cache unlinked for [{acc_name}] '{model_key}'.[/green]")
+        return
+    if len(matches) > 1:
+        accs = ", ".join(parse_cache_key(k)[0] or "?" for k in matches)
+        console.print(f"[yellow]Multiple accounts have a cache for '{model_key}' ({accs}). Specify --account <name>.[/yellow]")
+        raise typer.Exit(1)
+    console.print(f"[yellow]No cache linked for '{model_key}'.[/yellow]")
 
 
 @cache_app.command("prepare")
@@ -754,6 +810,7 @@ def cache_prepare(
     cfg = load_config()
     acc = find_kaggle_account(cfg, account) if account else (cfg.kaggle_accounts[0] if cfg.kaggle_accounts else None)
     user = (acc.username if acc and acc.username else "YOUR_USERNAME")
+    acc_flag = f" --account {acc.name}" if acc else ""
     slug = f"gguf-{model_key}"
     p = Path(out_dir)
     p.mkdir(parents=True, exist_ok=True)
@@ -762,4 +819,4 @@ def cache_prepare(
     console.print(f"[green]✓ Created {p / 'dataset-metadata.json'}[/green]")
     console.print(f"  1. Place files in [bold]{p}[/bold]: {', '.join([m.filename, *m.extra_files])}")
     console.print(f"  2. Upload (private): [cyan]kaggle datasets create -p {p}[/cyan]")
-    console.print(f"  3. Link it: [cyan]gpu-router cache link {model_key} {user}/{slug}[/cyan]")
+    console.print(f"  3. Link it: [cyan]gpu-router cache link {model_key} {user}/{slug}{acc_flag}[/cyan]")

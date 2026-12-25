@@ -61,7 +61,7 @@ from gpu_router.opencode import (
     unset_opencode_default,
 )
 from gpu_router.platform_utils import find_cli, safe_chmod
-from gpu_router.proxy import PROXY_LOG, ensure_proxy_running, is_proxy_running
+from gpu_router.proxy import PROXY_LOG, cancel_rotation, ensure_proxy_running, is_proxy_running, reset_rotation_cancel
 
 STRATEGIES = ["most_remaining", "soonest_refresh", "priority"]
 STRATEGY_LABELS = {
@@ -409,7 +409,7 @@ class HelpScreen(Screen):
         body.append("  gpu-router quota               all account quotas\n", style="#d4d4d4")
         body.append("  gpu-router account add kaggle <name>\n", style="#d4d4d4")
         body.append("  gpu-router account add colab  <name>\n", style="#d4d4d4")
-        body.append("  gpu-router cache link <model> <user/ds>\n", style="#d4d4d4")
+        body.append("  gpu-router cache link <model> <user/ds> [-a <acct>]\n", style="#d4d4d4")
         body.append("  gpu-router help                full CLI help\n", style="#d4d4d4")
 
         with Middle():
@@ -731,6 +731,7 @@ class GpuRouterApp(App):
                         on_progress=lambda m: self.call_from_thread(self.toast, m[:50]),
                     )
                     update_state(lambda s: setattr(s, "active", upstream))
+                    reset_rotation_cancel(cfg)
                     sync_opencode_context_if_registered(cfg, upstream.ctx)
                     self.call_from_thread(self.toast, f"ready: {upstream.model_alias}")
                     return
@@ -757,6 +758,7 @@ class GpuRouterApp(App):
                         on_progress=lambda m: self.call_from_thread(self.toast, m[:50]),
                     )
                     update_state(lambda s: setattr(s, "active", upstream))
+                    reset_rotation_cancel(cfg)
                     sync_opencode_context_if_registered(cfg, upstream.ctx)
                     self.call_from_thread(self.toast, f"ready: colab/{cacc.name}")
                     return
@@ -783,8 +785,11 @@ class GpuRouterApp(App):
         cfg = load_config()
         st = load_state()
         try:
+            was_rotating = cancel_rotation(cfg)
             active = st.active
             if active is None:
+                if was_rotating:
+                    self.call_from_thread(self.toast, "rotation cancelled")
                 return
             self.call_from_thread(self.toast, "stopping…")
             if active.provider == "kaggle":
@@ -793,7 +798,7 @@ class GpuRouterApp(App):
                 stop_colab(cfg, active=active)
             update_state(lambda s: setattr(s, "active", None))
             self._remote_status = None
-            self.call_from_thread(self.toast, "stopped")
+            self.call_from_thread(self.toast, "stopped" + (" (rotation cancelled)" if was_rotating else ""))
         finally:
             self._busy = False
             self._refresh_worker()

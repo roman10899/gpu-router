@@ -4,7 +4,6 @@
 
 **Turn free Kaggle (`2× T4`) & Google Colab (`1× T4`) quotas into one fast, persistent OpenAI-compatible LLM endpoint for OpenCode.**
 
-[![CI](https://github.com/roman10899/gpu-router/actions/workflows/ci.yml/badge.svg)](https://github.com/roman10899/gpu-router/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](#installation)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -43,12 +42,13 @@ OpenCode / any OpenAI client
 - **Cross-platform out of the box** — works on **Linux, macOS, and Windows** (uses `fcntl`/`msvcrt` locks, OS keyring via `keyring`, pure-Python SSH reconnect loop, zero `pkill`/`secret-tool` hard requirements).
 - **Minimal, zero-lag OpenCode-style TUI** — launches in **~35–45 ms** with zero blocking calls on the UI thread.
 - **Multi-account Kaggle pooling** — connect 2, 3, or N Kaggle accounts (30 GPU hrs/week each!), check combined quotas in parallel, and auto-rotate mid-session using `most_remaining`, `soonest_refresh`, or `priority`.
+- **Cancellable auto-rotation** — `gpu-router down` (or Stop in the TUI) sends `POST /__router/cancel-rotate` to abort any in-progress quota rotation before another kernel launches.
 - **Multi-account Google Colab Free pooling** — isolated session files and encrypted per-account OAuth slots in your OS keyring (SecretService/KWallet on Linux, Keychain on macOS, Credential Locker on Windows).
 - **One-click OpenCode patching** — sets or restores `gpu-router/uncensored` directly from the TUI (or `gpu-router opencode init`) while preserving your existing providers (e.g. OpenRouter).
 - **Instant remote shutdown from CLI** — `gpu-router down` calls a Bearer-protected `POST /__control/shutdown` endpoint so Kaggle kernels stop cleanly in ~1s without opening a browser.
 - **Idle auto-shutdown** — both Kaggle and Colab remote wrappers self-terminate after `idle_minutes` (default `20m`).
 - **Live `cloudflared` URL rotation** — keeps a detached `kaggle kernels logs -f` stream alive and hot-swaps the tunnel URL automatically if it drops.
-- **Private Kaggle Dataset caching** — mount GGUF weights from `/kaggle/input/` with `0s` download time using `gpu-router cache link`.
+- **Private Kaggle Dataset caching** — mount GGUF weights from `/kaggle/input/` with `0s` download time using `gpu-router cache link <model> <owner/slug> --account <name>` (scoped per account so private datasets never leak across accounts).
 - **Startup quality checks** — non-fatal text speed (`predicted_per_second`) and OpenAI JSON tool-call smoke tests.
 
 ---
@@ -162,11 +162,12 @@ gpu-router account toggle <name> --on|--off
 gpu-router account remove <name> [-p kaggle|colab]
 gpu-router account strategy <most_remaining|soonest_refresh|priority>
 
-# Private Kaggle Dataset Cache (0s model download)
-gpu-router cache prepare qwen3-coder-30b -o ./kaggle-cache
+# Private Kaggle Dataset Cache (0s model download, scoped per account)
+gpu-router cache prepare qwen3-coder-30b -o ./kaggle-cache --account default
 kaggle datasets create -p ./kaggle-cache
-gpu-router cache link qwen3-coder-30b <username>/gguf-qwen3-coder-30b
+gpu-router cache link qwen3-coder-30b <username>/gguf-qwen3-coder-30b --account default
 gpu-router cache list
+gpu-router cache remove qwen3-coder-30b --account default
 
 # OpenCode & Config
 gpu-router opencode init [--set-default]
@@ -193,7 +194,9 @@ gpu-router config set require_proxy_auth true
 python tests/test_router.py
 ```
 
-Covers cross-platform `file_lock` concurrency, multi-account Kaggle/Colab selection, `cloudflared` URL rotation parsing, proxy Bearer auth + keep-alive forwarding, TUI latency & navigation, dataset caching staging, and log-stream PID lifecycle.
+Covers cross-platform `file_lock` concurrency, multi-account Kaggle/Colab selection, `cloudflared` URL rotation parsing, proxy Bearer auth + keep-alive forwarding, TUI latency & navigation, dataset caching staging + per-account scoping, mid-session rotation cancellation, and log-stream PID lifecycle.
+
+> **CI note:** A cross-platform matrix workflow (Linux, macOS, Windows × Python 3.11–3.13) is included at [`.github/workflows/ci.yml`](.github/workflows/ci.yml). The status badge is temporarily hidden while GitHub Actions billing is paused on the repository account.
 
 ## License
 

@@ -78,7 +78,7 @@ class RouterConfig(BaseModel):
     auto_failover: bool = True
     auto_rotate_quota: bool = True
     quota_check_interval_s: int = 180
-    kaggle_dataset_cache: dict[str, str] = Field(default_factory=dict)  # model_key -> owner/dataset-slug
+    kaggle_dataset_cache: dict[str, str] = Field(default_factory=dict)  # "account:model_key" -> owner/dataset-slug
     kaggle_accounts: list[KaggleAccount] = Field(default_factory=list)
     colab_accounts: list[ColabAccount] = Field(default_factory=list)
 
@@ -218,6 +218,44 @@ def find_kaggle_account(cfg: RouterConfig, name: str) -> KaggleAccount | None:
 
 def find_colab_account(cfg: RouterConfig, name: str) -> ColabAccount | None:
     return next((a for a in cfg.colab_accounts if a.name == name), None)
+
+
+def cache_key_for(account_name: str, model_key: str) -> str:
+    """Return the scoped dataset cache key for an (account, model) pair."""
+    return f"{account_name}:{model_key}"
+
+
+def parse_cache_key(key: str) -> tuple[str | None, str]:
+    """Split a cache key into (account_name_or_None, model_key)."""
+    if ":" in key:
+        acc, model_key = key.split(":", 1)
+        return (acc or None), model_key
+    return None, key
+
+
+def get_cached_dataset(
+    cfg: RouterConfig,
+    account_name: str,
+    model_key: str,
+    username: str = "",
+) -> str | None:
+    """Resolve cached Kaggle dataset slug scoped to (account, model).
+
+    Lookup order:
+    1. Exact scoped key ``"<account_name>:<model_key>"``.
+    2. Legacy unscoped key ``"<model_key>"``, ONLY when dataset owner matches
+       ``username`` (prevents attaching account A's private dataset to account B).
+    """
+    cache = cfg.kaggle_dataset_cache or {}
+    scoped = cache.get(cache_key_for(account_name, model_key))
+    if scoped:
+        return scoped
+    legacy = cache.get(model_key)
+    if legacy and username and "/" in legacy:
+        owner = legacy.split("/", 1)[0].strip().lower()
+        if owner == username.strip().lower():
+            return legacy
+    return None
 
 
 def resolve_openrouter_api_key(cfg: RouterConfig) -> str:
