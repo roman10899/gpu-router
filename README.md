@@ -196,8 +196,6 @@ python tests/test_router.py
 
 Covers cross-platform `file_lock` concurrency, multi-account Kaggle/Colab selection, `cloudflared` URL rotation parsing, proxy Bearer auth + keep-alive forwarding, TUI latency & navigation, dataset caching staging + per-account scoping, mid-session rotation cancellation, and log-stream PID lifecycle.
 
-> **CI note:** A cross-platform matrix workflow (Linux, macOS, Windows × Python 3.11–3.13) is included at [`.github/workflows/ci.yml`](.github/workflows/ci.yml). The status badge is temporarily hidden while GitHub Actions billing is paused on the repository account.
-
 ## License
 
 [MIT](LICENSE) © 2026 [roman10899](https://github.com/roman10899)

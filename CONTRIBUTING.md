@@ -17,7 +17,6 @@ python tests/test_router.py
 ```
 
 The test suite requires no network access, no GPU, and no Kaggle/Colab credentials.
-CI automatically verifies Linux, macOS, and Windows across Python 3.11–3.13.
 
 ## Guidelines
 
