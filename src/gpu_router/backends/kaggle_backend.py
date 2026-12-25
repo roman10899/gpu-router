@@ -25,7 +25,7 @@ from gpu_router.config import (
     get_cached_dataset,
     update_config,
 )
-from gpu_router.platform_utils import find_cli, is_pid_alive, spawn_detached_kwargs, terminate_pid
+from gpu_router.platform_utils import find_cli, is_pid_alive, rewrite_url_with_doh, spawn_detached_kwargs, terminate_pid
 
 REMOTE_SCRIPT_PATH = Path(__file__).resolve().parent.parent / "remote" / "kaggle_server.py"
 
@@ -488,13 +488,23 @@ def stop_kaggle_remote(active: ActiveUpstream) -> bool:
         stop_kaggle_log_stream(active.account_name)
     if not active.url or not active.api_key:
         return False
+    url = f"{active.url.rstrip('/')}/__control/shutdown"
+    headers = {"Authorization": f"Bearer {active.api_key}"}
     try:
-        r = httpx.post(
-            f"{active.url.rstrip('/')}/__control/shutdown",
-            headers={"Authorization": f"Bearer {active.api_key}"},
-            timeout=10.0,
-        )
+        r = httpx.post(url, headers=headers, timeout=10.0)
         return r.status_code == 200
+    except httpx.ConnectError:
+        alt = rewrite_url_with_doh(url)
+        if not alt:
+            return False
+        ip_url, host_hdr, ext = alt
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                req = client.build_request("POST", ip_url, headers={**headers, **host_hdr}, extensions=ext)
+                r = client.send(req)
+                return r.status_code == 200
+        except Exception:
+            return False
     except Exception:
         return False
 
@@ -502,14 +512,24 @@ def stop_kaggle_remote(active: ActiveUpstream) -> bool:
 def get_kaggle_remote_status(active: ActiveUpstream) -> dict | None:
     if not active.url or not active.api_key:
         return None
+    url = f"{active.url.rstrip('/')}/__control/status"
+    headers = {"Authorization": f"Bearer {active.api_key}"}
     try:
-        r = httpx.get(
-            f"{active.url.rstrip('/')}/__control/status",
-            headers={"Authorization": f"Bearer {active.api_key}"},
-            timeout=5.0,
-        )
+        r = httpx.get(url, headers=headers, timeout=5.0)
         if r.status_code == 200:
             return r.json()
+    except httpx.ConnectError:
+        alt = rewrite_url_with_doh(url)
+        if alt:
+            ip_url, host_hdr, ext = alt
+            try:
+                with httpx.Client(timeout=5.0) as client:
+                    req = client.build_request("GET", ip_url, headers={**headers, **host_hdr}, extensions=ext)
+                    r = client.send(req)
+                    if r.status_code == 200:
+                        return r.json()
+            except Exception:
+                pass
     except Exception:
         pass
     return None

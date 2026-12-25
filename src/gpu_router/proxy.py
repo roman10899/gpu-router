@@ -47,7 +47,7 @@ from gpu_router.config import (
     update_config,
     update_state,
 )
-from gpu_router.platform_utils import is_pid_alive, spawn_detached_kwargs, terminate_pid
+from gpu_router.platform_utils import is_pid_alive, rewrite_url_with_doh, spawn_detached_kwargs, terminate_pid
 
 PROXY_LOG = LOGS_DIR / "proxy.log"
 _METRICS_LOCK = threading.Lock()
@@ -437,6 +437,27 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
                                 return
                     self._stream_back(resp)
             except httpx.HTTPError as exc:
+                # If system DNS failed on a fresh *.trycloudflare.com tunnel, retry via Cloudflare DoH
+                if isinstance(exc, httpx.ConnectError) and upstream.provider == "kaggle":
+                    alt = rewrite_url_with_doh(url)
+                    if alt is not None:
+                        ip_url, host_hdr, ext = alt
+                        try:
+                            doh_req = shared_client.build_request(
+                                self.command,
+                                ip_url,
+                                content=body or None,
+                                headers={**fwd_headers, **host_hdr},
+                                extensions=ext,
+                            )
+                            doh_resp = shared_client.send(doh_req, stream=True)
+                            try:
+                                self._stream_back(doh_resp)
+                                return
+                            finally:
+                                doh_resp.close()
+                        except httpx.HTTPError as doh_exc:
+                            exc = doh_exc
                 if upstream.provider != "openrouter" and cfg.auto_failover:
                     fb = build_openrouter_upstream(cfg)
                     if fb is not None:

@@ -479,6 +479,33 @@ def test_kaggle_quota_json_and_arg_filter() -> None:
     print("PASS: Kaggle quota JSON/table parser + token-boundary llama flag filter")
 
 
+def test_doh_rewrite_and_key_redaction() -> None:
+    import importlib.util
+    from gpu_router.backends.kaggle_backend import stage_kernel_dir
+    from gpu_router.platform_utils import rewrite_url_with_doh
+
+    # Non-trycloudflare hosts must NOT be rewritten
+    assert rewrite_url_with_doh("https://example.com/v1/models") is None
+    assert rewrite_url_with_doh("http://abc.trycloudflare.com/health") is None
+
+    with patch("gpu_router.platform_utils.resolve_doh_ipv4", return_value="104.16.231.132"):
+        res = rewrite_url_with_doh("https://demo-tunnel.trycloudflare.com/v1/chat/completions")
+        assert res is not None
+        ip_url, hdrs, ext = res
+        assert ip_url == "https://104.16.231.132/v1/chat/completions"
+        assert hdrs == {"Host": "demo-tunnel.trycloudflare.com"}
+        assert ext == {"sni_hostname": "demo-tunnel.trycloudflare.com"}
+
+    with tempfile.TemporaryDirectory() as td:
+        stage_kernel_dir(Path(td), "u", "s", "a", get_model("qwen3-coder-30b"), 32768, 20, 11.5)
+        spec = importlib.util.spec_from_file_location("ks_redact", str(Path(td) / "server.py"))
+        ks = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ks)
+        out = ks.redact_cmd(["llama-server", "--api-key", "sk-kr-secret", "-ngl", "99"])
+        assert "sk-kr-secret" not in out and "--api-key ***" in out
+    print("PASS: trycloudflare DoH URL rewrite (SNI+Host) + --api-key log redaction")
+
+
 if __name__ == "__main__":
     test_flock_concurrent_updates()
     test_kaggle_and_colab_account_pools()
@@ -494,4 +521,5 @@ if __name__ == "__main__":
     test_colab_keyring_slot_isolation()
     test_config_lock_and_validation()
     test_kaggle_quota_json_and_arg_filter()
-    print("\nALL 14 TESTS PASSED!")
+    test_doh_rewrite_and_key_redaction()
+    print("\nALL 15 TESTS PASSED!")

@@ -322,18 +322,27 @@ def wait_for_llama(proc: subprocess.Popen, log_path: Path, timeout_s: int = 360)
     raise RuntimeError(f"llama-server timed out after {timeout_s}s:\n{tail}")
 
 
+def redact_cmd(cmd: list[str]) -> str:
+    """Render a command line for logs with any --api-key value masked."""
+    masked = list(cmd)
+    for i, tok in enumerate(masked):
+        if tok == "--api-key" and i + 1 < len(masked):
+            masked[i + 1] = "***"
+    return " ".join(masked)
+
+
 def smoke_tests(api_key: str, model_alias: str, llama_log: Path | None = None) -> None:
-    """Non-fatal startup smoke tests: logs speed & tool-calling without killing a healthy server."""
+    """Non-fatal startup smoke tests: logs warm speed & tool-calling without killing a healthy server."""
     base = f"http://127.0.0.1:{LLAMA_PORT}"
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
 
-    # 1. Text generation speed smoke test
+    # 1a. Warmup call (absorbs first-prompt CUDA JIT compilation)
     try:
         payload = json.dumps(
             {
                 "model": model_alias,
                 "messages": [{"role": "user", "content": "Reply with OK and 2+2 in one short line."}],
-                "max_tokens": 64,
+                "max_tokens": 32,
                 "temperature": 0.0,
             }
         ).encode()
@@ -343,16 +352,35 @@ def smoke_tests(api_key: str, model_alias: str, llama_log: Path | None = None) -
             data = json.loads(resp.read().decode())
         dt = max(time.time() - t0, 0.01)
         text = (data["choices"][0]["message"].get("content") or "").strip()
-        toks = data.get("usage", {}).get("completion_tokens", 0)
-        timings = data.get("timings") or {}
+        log(f"Smoke #1 warmup OK ({dt:.1f}s incl. CUDA JIT): {text!r}")
+    except Exception as exc:
+        log(f"Smoke #1 warmup WARN: {exc}")
+        if llama_log and llama_log.exists():
+            log("[llama tail]\n" + llama_log.read_text(encoding="utf-8", errors="replace")[-1200:])
+
+    # 1b. Post-warmup decode throughput probe (accurate tok/s)
+    try:
+        spd_payload = json.dumps(
+            {
+                "model": model_alias,
+                "messages": [{"role": "user", "content": "List numbers 1 to 20 separated by spaces."}],
+                "max_tokens": 48,
+                "temperature": 0.0,
+            }
+        ).encode()
+        sreq = urllib.request.Request(f"{base}/v1/chat/completions", data=spd_payload, headers=headers)
+        t0 = time.time()
+        with urllib.request.urlopen(sreq, timeout=60) as resp:
+            sdata = json.loads(resp.read().decode())
+        dt = max(time.time() - t0, 0.01)
+        toks = sdata.get("usage", {}).get("completion_tokens", 0)
+        timings = sdata.get("timings") or {}
         pred_tps = timings.get("predicted_per_second")
         tps = float(pred_tps) if pred_tps else (toks / dt if toks else 0.0)
         _RUNTIME["smoke_tps"] = round(tps, 1)
-        log(f"Smoke #1 text OK ({dt:.2f}s incl. warmup, decode={tps:.1f} tok/s): {text!r}")
+        log(f"Smoke #1b speed OK (decode={tps:.1f} tok/s, {toks} toks in {dt:.2f}s)")
     except Exception as exc:
-        log(f"Smoke #1 text WARN: {exc}")
-        if llama_log and llama_log.exists():
-            log("[llama tail]\n" + llama_log.read_text(encoding="utf-8", errors="replace")[-1200:])
+        log(f"Smoke #1b speed WARN: {exc}")
 
     # 2. Tool-call JSON smoke test (critical for OpenCode)
     try:
@@ -454,7 +482,7 @@ class ControlProxyHandler(BaseHTTPRequestHandler):
             if not self._authorized():
                 self._send_json(401, {"error": "unauthorized"})
                 return True
-            log("Received remote POST /__control/shutdown — stopping Kaggle session now!")
+            log("Received remote POST /__control/shutdown -- stopping Kaggle session now!")
             _RUNTIME["shutdown_reason"] = "remote_shutdown"
             self._send_json(200, {"ok": True, "status": "shutting_down"})
             _SHUTDOWN_EVENT.set()
@@ -638,7 +666,7 @@ def main() -> None:
     if extra_args:
         cmd += filter_supported_args(list(extra_args), help_text)
 
-    log(f"Launching llama-server: {' '.join(cmd)}")
+    log(f"Launching llama-server: {redact_cmd(cmd)}")
     llama_f = open(llama_log, "w", encoding="utf-8")
     try:
         llama_proc = subprocess.Popen(cmd, env=make_llama_env(llama_bin), stdout=llama_f, stderr=subprocess.STDOUT)

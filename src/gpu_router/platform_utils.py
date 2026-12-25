@@ -7,13 +7,65 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
+from urllib.parse import urlsplit, urlunsplit
 
 IS_WINDOWS = sys.platform == "win32"
 IS_MACOS = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
+
+_DOH_CACHE: dict[str, tuple[str, float]] = {}
+_DOH_LOCK = threading.Lock()
+
+
+def resolve_doh_ipv4(hostname: str) -> str | None:
+    """Resolve an A record via Cloudflare DoH (cached) for *.trycloudflare.com hosts."""
+    if not hostname or not hostname.endswith(".trycloudflare.com"):
+        return None
+    now = time.monotonic()
+    with _DOH_LOCK:
+        cached = _DOH_CACHE.get(hostname)
+        if cached and cached[1] > now:
+            return cached[0]
+    try:
+        import httpx
+
+        r = httpx.get(
+            "https://cloudflare-dns.com/dns-query",
+            params={"name": hostname, "type": "A"},
+            headers={"accept": "application/dns-json"},
+            timeout=4.0,
+        )
+        if r.status_code != 200:
+            return None
+        for ans in r.json().get("Answer") or []:
+            if ans.get("type") == 1 and ans.get("data"):
+                ip = str(ans["data"])
+                ttl = min(max(int(ans.get("TTL", 120)), 30), 300)
+                with _DOH_LOCK:
+                    _DOH_CACHE[hostname] = (ip, now + ttl)
+                return ip
+    except Exception:
+        pass
+    return None
+
+
+def rewrite_url_with_doh(url: str) -> tuple[str, dict[str, str], dict[str, object]] | None:
+    """Fallback URL using Cloudflare DoH IP + Host header + TLS SNI for trycloudflare hosts."""
+    parsed = urlsplit(url)
+    host = parsed.hostname or ""
+    if parsed.scheme != "https" or not host.endswith(".trycloudflare.com"):
+        return None
+    ip = resolve_doh_ipv4(host)
+    if not ip:
+        return None
+    port_part = f":{parsed.port}" if parsed.port else ""
+    ip_url = urlunsplit((parsed.scheme, f"{ip}{port_part}", parsed.path, parsed.query, parsed.fragment))
+    return ip_url, {"Host": host}, {"sni_hostname": host}
 
 
 def default_config_dir() -> Path:

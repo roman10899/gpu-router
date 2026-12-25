@@ -257,14 +257,14 @@ def models() -> None:
 def quota() -> None:
     """Query weekly GPU quota across ALL connected Kaggle accounts + Colab + OpenRouter."""
     cfg = load_config()
-    tbl = Table(title="Quota Pool & Backends")
+    tbl = Table(title="Quota Pool & Backends", expand=False)
     tbl.add_column("Provider", style="cyan", no_wrap=True)
     tbl.add_column("Account", style="bold", no_wrap=True)
-    tbl.add_column("Username", no_wrap=True)
+    tbl.add_column("User", overflow="fold")
     tbl.add_column("Used", justify="right", no_wrap=True)
-    tbl.add_column("Remaining", justify="right", style="green", no_wrap=True)
+    tbl.add_column("Rem.", justify="right", style="green", no_wrap=True)
     tbl.add_column("Total", justify="right", no_wrap=True)
-    tbl.add_column("Refresh / Info")
+    tbl.add_column("Info", overflow="fold")
     tbl.add_column("Status", no_wrap=True)
 
     total_rem = 0.0
@@ -276,27 +276,28 @@ def quota() -> None:
         if q.ok and acc.enabled:
             total_rem += q.remaining_hours
             total_cap += q.total_hours
+        refresh_short = q.refresh_at.split("T")[0] if (q.ok and q.refresh_at) else (q.error[:28] if not q.ok else "")
         tbl.add_row(
-            "kaggle (2×T4)",
+            "kaggle",
             acc.name,
             q.username or acc.username or "—",
-            f"{q.used_hours:.2f}h" if q.ok else "—",
-            f"{q.remaining_hours:.2f}h" if q.ok else "—",
-            f"{q.total_hours:.2f}h" if q.ok else "—",
-            q.refresh_at if q.ok else q.error[:45],
+            f"{q.used_hours:.1f}h" if q.ok else "—",
+            f"{q.remaining_hours:.1f}h" if q.ok else "—",
+            f"{q.total_hours:.0f}h" if q.ok else "—",
+            refresh_short,
             status,
         )
 
     for cq in fetch_all_colab_quotas(cfg):
         tbl.add_row(
-            "colab (1×T4)",
+            "colab",
             cq.account,
             "—",
             "—",
             "free" if cq.ok else "—",
             "—",
-            cq.refresh_at if cq.ok else cq.error[:45],
-            "[green]OK[/green]" if cq.ok else "[yellow]auth needed[/yellow]",
+            cq.refresh_at if cq.ok else cq.error[:28],
+            "[green]OK[/green]" if cq.ok else "[yellow]auth[/yellow]",
         )
 
     or_key = resolve_openrouter_api_key(cfg)
@@ -308,7 +309,7 @@ def quota() -> None:
         ":free" if (cfg.openrouter_enabled and or_key) else "—",
         "—",
         cfg.openrouter_model,
-        "[green]READY[/green]" if (cfg.openrouter_enabled and or_key) else "[dim]off/no key[/dim]",
+        "[green]READY[/green]" if (cfg.openrouter_enabled and or_key) else "[dim]off[/dim]",
     )
     console.print(tbl)
     console.print(f"\n[bold]Total Kaggle GPU pool:[/bold] [green]{total_rem:.2f}h[/green] / {total_cap:.2f}h ({len(cfg.kaggle_accounts)} acct.)")
