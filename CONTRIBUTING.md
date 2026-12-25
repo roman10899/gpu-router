@@ -5,7 +5,7 @@ Thanks for your interest in improving `gpu-router`!
 ## Local Setup
 
 ```bash
-git clone https://github.com/ROMAN1089/gpu-router.git
+git clone https://github.com/roman10899/gpu-router.git
 cd gpu-router
 uv tool install --editable .
 ```

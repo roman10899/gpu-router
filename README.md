@@ -4,7 +4,7 @@
 
 **Turn free Kaggle (`2× T4`) & Google Colab (`1× T4`) quotas into one fast, persistent OpenAI-compatible LLM endpoint for OpenCode.**
 
-[![CI](https://github.com/ROMAN1089/gpu-router/actions/workflows/ci.yml/badge.svg)](https://github.com/ROMAN1089/gpu-router/actions/workflows/ci.yml)
+[![CI](https://github.com/roman10899/gpu-router/actions/workflows/ci.yml/badge.svg)](https://github.com/roman10899/gpu-router/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](#installation)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -101,7 +101,7 @@ Measured end-to-end through `http://127.0.0.1:18100/v1` → Cloudflare Quick Tun
 
 ```bash
 # Install from GitHub with uv (recommended)
-uv tool install git+https://github.com/ROMAN1089/gpu-router.git
+uv tool install git+https://github.com/roman10899/gpu-router.git
 
 # Install provider CLIs if you don't have them yet
 uv tool install kaggle
@@ -111,7 +111,7 @@ uv tool install google-colab-cli   # optional
 Or install from source:
 
 ```bash
-git clone https://github.com/ROMAN1089/gpu-router.git
+git clone https://github.com/roman10899/gpu-router.git
 cd gpu-router
 uv tool install --editable .
 ```
@@ -197,4 +197,4 @@ Covers cross-platform `file_lock` concurrency, multi-account Kaggle/Colab select
 
 ## License
 
-[MIT](LICENSE) © 2026 [ROMAN1089](https://github.com/ROMAN1089)
+[MIT](LICENSE) © 2026 [roman10899](https://github.com/roman10899)

@@ -9,7 +9,7 @@ description = "Cross-platform multi-account Kaggle 2xT4 + Colab Free T4 + OpenRo
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
-authors = [{ name = "ROMAN1089" }]
+authors = [{ name = "roman10899" }]
 keywords = [
     "llm",
     "kaggle",
@@ -56,9 +56,9 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/ROMAN1089/gpu-router"
-Repository = "https://github.com/ROMAN1089/gpu-router"
-Issues = "https://github.com/ROMAN1089/gpu-router/issues"
+Homepage = "https://github.com/roman10899/gpu-router"
+Repository = "https://github.com/roman10899/gpu-router"
+Issues = "https://github.com/roman10899/gpu-router/issues"
 
 [project.scripts]
 gpu-router = "gpu_router.cli:app"
