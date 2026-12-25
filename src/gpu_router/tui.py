@@ -9,8 +9,8 @@ Performance guarantee:
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,10 +33,12 @@ from gpu_router.backends.colab_backend import (
     stop_colab,
 )
 from gpu_router.backends.kaggle_backend import (
+    StartCancelled,
     fetch_account_quota,
     fetch_all_quotas,
     get_account_username,
     get_kaggle_remote_status,
+    read_log_tail,
     select_best_account,
     start_kaggle,
     stop_kaggle_remote,
@@ -52,7 +54,9 @@ from gpu_router.config import (
     load_state,
     resolve_openrouter_api_key,
     save_config,
+    update_config,
     update_state,
+    validate_account_name,
 )
 from gpu_router.opencode import (
     get_opencode_status,
@@ -97,6 +101,12 @@ def _add_kaggle_account_interactive() -> tuple[bool, str]:
     name = input("  Name (e.g. work, alt2; Enter to cancel): ").strip()
     if not name:
         return False, "cancelled"
+    try:
+        name = validate_account_name(name)
+    except ValueError as exc:
+        print(f"  {exc}")
+        input("\n  Enter to go back...")
+        return False, "invalid name"
     cfg = load_config()
     if find_kaggle_account(cfg, name):
         print(f"  Account '{name}' already exists.")
@@ -118,9 +128,13 @@ def _add_kaggle_account_interactive() -> tuple[bool, str]:
         acc.last_remaining_hours = q.remaining_hours
         acc.last_total_hours = q.total_hours
         acc.last_refresh_at = q.refresh_at
-    cfg.kaggle_accounts.append(acc)
-    save_config(cfg)
-    print(f"\n  ✓ kaggle/{name} ({acc.username}) — {q.remaining_hours:.1f} / {q.total_hours:.0f}h")
+    else:
+        acc.last_error = q.error
+    update_config(lambda latest: latest.kaggle_accounts.append(acc))
+    if q.ok:
+        print(f"\n  ✓ kaggle/{name} ({acc.username}) — {q.remaining_hours:.1f} / {q.total_hours:.0f}h")
+    else:
+        print(f"\n  ! kaggle/{name} ({acc.username or '?'}) added, quota check failed: {q.error}")
     input("\n  Enter to go back...")
     return True, f"added kaggle/{name}"
 
@@ -209,6 +223,7 @@ class AccountsScreen(Screen):
         super().__init__()
         self._k_quotas = None
         self._c_quotas = None
+        self._pending_delete: tuple[str, float] | None = None
 
     def compose(self) -> ComposeResult:
         with Middle():
@@ -299,6 +314,15 @@ class AccountsScreen(Screen):
         if ol.highlighted is None:
             return
         oid = str(ol.get_option_at_index(ol.highlighted).id)
+        if not (oid.startswith("ktoggle:") or oid.startswith("ctoggle:")):
+            return
+        now = time.monotonic()
+        if not (self._pending_delete and self._pending_delete[0] == oid and now - self._pending_delete[1] <= 4.0):
+            self._pending_delete = (oid, now)
+            name = oid.split(":", 1)[1]
+            self.query_one("#acc-summary", Static).update(f"press x again within 4s to delete '{name}'")
+            return
+        self._pending_delete = None
         cfg = load_config()
         if oid.startswith("ktoggle:"):
             name = oid.split(":", 1)[1]
@@ -380,7 +404,7 @@ class LogsScreen(Screen):
         if not target:
             lv.write_line("no logs yet")
             return
-        for ln in target.read_text(errors="replace").replace("\r", "\n").splitlines()[-100:]:
+        for ln in read_log_tail(target, max_bytes=65536).replace("\r", "\n").splitlines()[-100:]:
             lv.write_line(ln)
 
 
@@ -528,6 +552,9 @@ class GpuRouterApp(App):
         self._kaggle_cap: float | None = cap if cap > 0 else None
         self._remote_status: dict | None = None
         self._busy = False
+        self._starting = False
+        self._refreshing = False
+        self._start_cancel = threading.Event()
 
     def compose(self) -> ComposeResult:
         with Middle():
@@ -607,7 +634,9 @@ class GpuRouterApp(App):
 
         prev = menu.highlighted or 0
         menu.clear_options()
-        if active is None:
+        if active is None and self._starting:
+            menu.add_option(Option("■  Cancel         startup", id="stop"))
+        elif active is None:
             menu.add_option(Option(f"▸  Start          {cfg.default_kaggle_model}", id="start"))
         else:
             menu.add_option(Option("■  Stop           GPU", id="stop"))
@@ -627,6 +656,7 @@ class GpuRouterApp(App):
         oid = str(event.option.id)
         if oid == "start":
             self._start_auto()
+            self._paint_home()
         elif oid == "stop":
             self._stop_active()
         elif oid == "models":
@@ -645,7 +675,7 @@ class GpuRouterApp(App):
         elif oid == "oc_open":
             register_opencode_provider(load_config(), set_default=True)
             with self.suspend():
-                subprocess.run(["opencode"])
+                subprocess.run([find_cli("opencode")])
             self._cfg = load_config()
             self._oc = get_opencode_status(self._cfg)
             self._paint_home()
@@ -660,6 +690,7 @@ class GpuRouterApp(App):
         self.push_screen(HelpScreen())
 
     def action_refresh(self) -> None:
+        self._refreshing = True
         self.toast("refreshing…")
         self._refresh_worker()
 
@@ -695,29 +726,32 @@ class GpuRouterApp(App):
         self._kaggle_rem = rem
         self._kaggle_cap = cap
         self._remote_status = rstat
-        try:
-            tw = self.screen_stack[0].query_one("#toast", Static)
-            if str(tw.render()) == "refreshing…":
-                tw.update("")
-        except Exception:
-            pass
+        if self._refreshing:
+            self._refreshing = False
+            try:
+                self.screen_stack[0].query_one("#toast", Static).update("")
+            except Exception:
+                pass
         self._paint_home()
 
     def _start_auto(self) -> None:
         if self._busy:
             self.toast("already starting…")
             return
+        self._start_cancel.clear()
         self._start_worker()
 
     @work(thread=True)
     def _start_worker(self) -> None:
         self._busy = True
+        self._starting = True
         cfg = load_config()
         try:
+            cancel_rotation(cfg)
             # 1. Try all Kaggle accounts
             k_model: ModelProfile = get_model(cfg.default_kaggle_model)
             tried_k: set[str] = set()
-            while True:
+            while not self._start_cancel.is_set():
                 acc, _q = select_best_account(cfg, exclude_names=tried_k)
                 if acc is None:
                     break
@@ -729,22 +763,37 @@ class GpuRouterApp(App):
                         acc,
                         k_model,
                         on_progress=lambda m: self.call_from_thread(self.toast, m[:50]),
+                        cancel_event=self._start_cancel,
                     )
                     update_state(lambda s: setattr(s, "active", upstream))
                     reset_rotation_cancel(cfg)
                     sync_opencode_context_if_registered(cfg, upstream.ctx)
                     self.call_from_thread(self.toast, f"ready: {upstream.model_alias}")
                     return
+                except StartCancelled:
+                    self.call_from_thread(self.toast, "startup cancelled")
+                    return
                 except Exception as exc:
-                    acc.cooldown_until = time.time() + 300
-                    acc.last_error = str(exc)[:200]
-                    save_config(cfg)
+                    err_s = str(exc)[:200]
+                    cd_ts = time.time() + 300
+
+                    def _mark_k(latest, _name: str = acc.name, _err: str = err_s, _cd: float = cd_ts) -> None:
+                        a = find_kaggle_account(latest, _name)
+                        if a:
+                            a.cooldown_until = _cd
+                            a.last_error = _err
+
+                    update_config(_mark_k)
                     self.call_from_thread(self.toast, f"kaggle/{acc.name} failed, trying next…")
+
+            if self._start_cancel.is_set():
+                self.call_from_thread(self.toast, "startup cancelled")
+                return
 
             # 2. Fallback to Colab Free accounts pool
             c_model: ModelProfile = get_model(cfg.default_colab_model)
             tried_c: set[str] = set()
-            while True:
+            while not self._start_cancel.is_set():
                 cacc = select_best_colab_account(cfg, exclude_names=tried_c)
                 if cacc is None:
                     break
@@ -763,17 +812,29 @@ class GpuRouterApp(App):
                     self.call_from_thread(self.toast, f"ready: colab/{cacc.name}")
                     return
                 except Exception as exc:
-                    cacc.cooldown_until = time.time() + 300
-                    cacc.last_error = str(exc)[:200]
-                    save_config(cfg)
+                    err_s = str(exc)[:200]
+                    cd_ts = time.time() + 300
+
+                    def _mark_c(latest, _name: str = cacc.name, _err: str = err_s, _cd: float = cd_ts) -> None:
+                        a = find_colab_account(latest, _name)
+                        if a:
+                            a.cooldown_until = _cd
+                            a.last_error = _err
+
+                    update_config(_mark_c)
                     self.call_from_thread(self.toast, f"colab/{cacc.name} failed…")
 
             self.call_from_thread(self.toast, "no GPUs available (OpenRouter fallback active)")
         finally:
             self._busy = False
+            self._starting = False
             self._refresh_worker()
 
     def _stop_active(self) -> None:
+        if self._starting:
+            self._start_cancel.set()
+            self.toast("cancelling startup…")
+            return
         if self._busy:
             self.toast("please wait…")
             return

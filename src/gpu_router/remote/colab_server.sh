@@ -30,8 +30,10 @@ LLAMA_BIN="$(find "$WORKDIR/llama" -type f -name llama-server -executable 2>/dev
 if [ -z "$LLAMA_BIN" ]; then
   if [ "${DRIVER_MAJOR:-0}" -ge 570 ]; then
     echo "[colab] Installing prebuilt llama.cpp ${LLAMA_TAG} (CUDA 12.8)..."
-    curl -fSL -o "$WORKDIR/llama.tgz" "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz"
-    curl -fSL -o "$WORKDIR/cudart.tgz" "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/cudart-llama-${LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz"
+    curl -fSL --retry 5 --retry-delay 3 -o "$WORKDIR/llama.tgz.part" "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz"
+    mv -f "$WORKDIR/llama.tgz.part" "$WORKDIR/llama.tgz"
+    curl -fSL --retry 5 --retry-delay 3 -o "$WORKDIR/cudart.tgz.part" "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/cudart-llama-${LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz"
+    mv -f "$WORKDIR/cudart.tgz.part" "$WORKDIR/cudart.tgz"
     tar -xzf "$WORKDIR/llama.tgz" -C "$WORKDIR/llama"
     tar -xzf "$WORKDIR/cudart.tgz" -C "$WORKDIR/llama"
     rm -f "$WORKDIR/llama.tgz" "$WORKDIR/cudart.tgz"
@@ -49,8 +51,8 @@ if [ -z "$LLAMA_BIN" ]; then
 fi
 
 MODEL_PATH="$WORKDIR/models/$MODEL_FILE"
-if [ ! -f "$MODEL_PATH" ]; then
-  rm -f "$WORKDIR/models/"*.gguf
+if [ ! -s "$MODEL_PATH" ] || [ "$(stat -c%s "$MODEL_PATH" 2>/dev/null || echo 0)" -lt 104857600 ]; then
+  rm -f "$WORKDIR/models/"*.gguf "$WORKDIR/models/"*.part
   echo "[colab] Downloading $MODEL_FILE ..."
   curl -fSL --retry 5 --retry-delay 3 -C - -o "${MODEL_PATH}.part" \
     "https://huggingface.co/${HF_REPO}/resolve/main/${MODEL_FILE}"
@@ -80,6 +82,7 @@ nohup "$LLAMA_BIN" \
   --port "$LLAMA_PORT" \
   --api-key "$API_KEY" \
   -ngl 99 \
+  -np 1 \
   -c "$CTX" \
   -ctk q8_0 -ctv q8_0 \
   -b 1024 -ub 256 \
@@ -109,7 +112,7 @@ fi
 
 # Start lightweight control + idle-watchdog proxy on 127.0.0.1:8090
 cat > "$WORKDIR/colab_control_proxy.py" <<'PY'
-import http.client, json, os, signal, subprocess, sys, threading, time
+import hmac, http.client, json, os, signal, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PUBLIC_PORT, LLAMA_PORT = int(sys.argv[1]), int(sys.argv[2])
@@ -122,14 +125,19 @@ ST = {"started_at": time.time(), "last_req": time.time(), "reqs": 0, "active": 0
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
-    def _auth(self): return self.headers.get("Authorization", "") == f"Bearer {API_KEY}"
+    def _auth(self): return bool(API_KEY) and hmac.compare_digest(self.headers.get("Authorization", ""), f"Bearer {API_KEY}")
     def _json(self, code, obj):
         b = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(b)))
+        self.send_header("Connection", "close")
+        self.close_connection = True
         self.end_headers()
-        self.wfile.write(b)
+        try:
+            self.wfile.write(b)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
     def _fwd(self):
         if self.path == "/__control/status" and self.command == "GET":
             if not self._auth(): return self._json(401, {"error": "unauthorized"})
@@ -165,6 +173,7 @@ class H(BaseHTTPRequestHandler):
                 if k.lower() not in ("transfer-encoding", "connection", "keep-alive"):
                     self.send_header(k, v)
             self.send_header("Connection", "close")
+            self.close_connection = True
             self.end_headers()
             while True:
                 ch = resp.read1(8192) if hasattr(resp, "read1") else resp.read(4096)
@@ -172,19 +181,30 @@ class H(BaseHTTPRequestHandler):
                 self.wfile.write(ch); self.wfile.flush()
                 if is_inf:
                     with LOCK: ST["last_req"] = time.time()
-        except BrokenPipeError:
+        except (BrokenPipeError, ConnectionResetError):
             pass
+        except Exception as exc:
+            try:
+                self._json(502, {"error": f"llama-server proxy error: {exc}"})
+            except Exception:
+                pass
         finally:
             conn.close()
             if is_inf:
                 with LOCK: ST["active"] = max(0, ST["active"] - 1)
     def do_GET(self): self._fwd()
     def do_POST(self): self._fwd()
+    def do_OPTIONS(self): self._fwd()
 
 srv = ThreadingHTTPServer(("127.0.0.1", PUBLIC_PORT), H)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 while not STOP.is_set():
-    time.sleep(5)
+    if STOP.wait(5):
+        break
+    try:
+        os.kill(LLAMA_PID, 0)
+    except OSError:
+        break
     with LOCK:
         idle = time.time() - ST["last_req"]
         act = ST["active"]

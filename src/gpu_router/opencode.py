@@ -7,17 +7,20 @@ import shutil
 from pathlib import Path
 
 from gpu_router.catalog import get_model
-from gpu_router.config import RouterConfig
+from gpu_router.config import RouterConfig, strip_jsonc
 from gpu_router.platform_utils import default_opencode_config_dir
 
-OPENCODE_CONFIG_DIR = default_opencode_config_dir()
+
+def _opencode_config_dir() -> Path:
+    return default_opencode_config_dir()
 
 
 def _resolve_opencode_config_path() -> Path:
-    jsonc = OPENCODE_CONFIG_DIR / "opencode.jsonc"
+    oc_dir = _opencode_config_dir()
+    jsonc = oc_dir / "opencode.jsonc"
     if jsonc.exists():
         return jsonc
-    j = OPENCODE_CONFIG_DIR / "opencode.json"
+    j = oc_dir / "opencode.json"
     if j.exists():
         return j
     return jsonc
@@ -37,16 +40,16 @@ def register_opencode_provider(
     set_default: bool = False,
     context_limit: int | None = None,
 ) -> Path:
-    OPENCODE_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    _opencode_config_dir().mkdir(parents=True, exist_ok=True)
     target = _resolve_opencode_config_path()
     data: dict = {"$schema": "https://opencode.ai/config.json"}
     if target.exists():
         bak = target.with_name(target.name + ".bak")
         if not bak.exists():
             shutil.copy2(target, bak)
-        raw = target.read_text().strip()
+        raw = target.read_text(encoding="utf-8").strip()
         if raw:
-            data = json.loads(raw)
+            data = json.loads(strip_jsonc(raw))
 
     data.setdefault("$schema", "https://opencode.ai/config.json")
     providers = data.setdefault("providers", {})
@@ -85,7 +88,7 @@ def register_opencode_provider(
         data["model"] = f"gpu-router/{cfg.virtual_model_name}"
 
     tmp = target.with_name(target.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     tmp.replace(target)
     return target
 
@@ -102,8 +105,8 @@ def get_opencode_status(cfg: RouterConfig) -> dict[str, object]:
     if not target.exists():
         return {"path": str(target), "registered": False, "is_default": False, "model": ""}
     try:
-        raw = target.read_text().strip()
-        data = json.loads(raw) if raw else {}
+        raw = target.read_text(encoding="utf-8").strip()
+        data = json.loads(strip_jsonc(raw)) if raw else {}
     except Exception:
         return {"path": str(target), "registered": False, "is_default": False, "model": ""}
     registered = "gpu-router" in (data.get("providers") or {})
@@ -120,11 +123,11 @@ def unset_opencode_default() -> Path:
     target = _resolve_opencode_config_path()
     if not target.exists():
         return target
-    raw = target.read_text().strip()
-    data = json.loads(raw) if raw else {}
+    raw = target.read_text(encoding="utf-8").strip()
+    data = json.loads(strip_jsonc(raw)) if raw else {}
     if "model" in data and str(data["model"]).startswith("gpu-router/"):
         del data["model"]
         tmp = target.with_name(target.name + ".tmp")
-        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         tmp.replace(target)
     return target

@@ -49,9 +49,8 @@ def default_opencode_config_dir() -> Path:
 
 
 def default_colab_sessions_path() -> Path:
-    xdg = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(xdg) if xdg else (Path.home() / ".config")
-    return base / "colab-cli" / "sessions.json"
+    # google-colab-cli hardcodes ~/.config/colab-cli/sessions.json (ignores XDG_CONFIG_HOME)
+    return Path.home() / ".config" / "colab-cli" / "sessions.json"
 
 
 def safe_chmod(path: Path, mode: int) -> None:
@@ -68,13 +67,25 @@ def safe_chmod(path: Path, mode: int) -> None:
 def file_lock(lock_path: Path) -> Iterator[None]:
     """Cross-platform exclusive advisory file lock (fcntl on POSIX, msvcrt on Windows)."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path.touch(exist_ok=True)
+    if not lock_path.exists() or lock_path.stat().st_size == 0:
+        with open(lock_path, "ab") as init_fh:
+            init_fh.write(b"\x00")
     with open(lock_path, "r+b") as fh:
         if IS_WINDOWS:
             import msvcrt
+            import time
 
             fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            locked = False
+            deadline = time.monotonic() + 30.0
+            while not locked:
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Could not acquire lock on {lock_path}")
+                    time.sleep(0.05)
             try:
                 yield
             finally:
@@ -97,13 +108,24 @@ def is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if IS_WINDOWS:
-        res = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        return str(pid) in res.stdout
+        import csv
+        import io
+
+        try:
+            res = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if res.returncode != 0:
+                return False
+            for row in csv.reader(io.StringIO(res.stdout)):
+                if len(row) >= 2 and row[1].strip() == str(pid):
+                    return True
+            return False
+        except Exception:
+            return False
     try:
         os.kill(pid, 0)
         return True

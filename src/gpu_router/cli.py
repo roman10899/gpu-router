@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -49,7 +48,9 @@ from gpu_router.config import (
     parse_cache_key,
     resolve_openrouter_api_key,
     save_config,
+    update_config,
     update_state,
+    validate_account_name,
 )
 from gpu_router.opencode import register_opencode_provider, sync_opencode_context_if_registered
 from gpu_router.platform_utils import find_cli, safe_chmod
@@ -58,6 +59,7 @@ from gpu_router.proxy import (
     cancel_rotation,
     ensure_proxy_running,
     is_proxy_running,
+    reload_proxy_config,
     reset_rotation_cancel,
     run_proxy_forever,
     stop_proxy,
@@ -147,8 +149,9 @@ def _activate_upstream(upstream) -> None:
         st.history = st.history[-50:]
 
     update_state(_apply)
-    reset_rotation_cancel(load_config())
-    sync_opencode_context_if_registered(load_config(), upstream.ctx)
+    cfg = load_config()
+    reset_rotation_cancel(cfg)
+    sync_opencode_context_if_registered(cfg, upstream.ctx)
 
 
 def _print_ready(cfg: RouterConfig, upstream) -> None:
@@ -321,9 +324,19 @@ def up(
 ) -> None:
     """Start the local proxy and launch the best available backend (auto-failover across Kaggle accounts)."""
     cfg = load_config()
+    if model is not None:
+        try:
+            get_model(model)
+        except KeyError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(1)
+
     if not ensure_proxy_running(cfg):
         console.print(f"[red]Failed to start local proxy. Check {PROXY_LOG}[/red]")
         raise typer.Exit(1)
+
+    # Abort any stale background quota rotation before manually launching a backend
+    cancel_rotation(cfg)
 
     if set_opencode:
         p = register_opencode_provider(cfg, set_default=True)
@@ -361,9 +374,16 @@ def up(
                 except Exception as exc:
                     last_err = str(exc)
                     console.print(f"[red]✗ Kaggle '{acc.name}' failed: {exc}[/red]")
-                    acc.last_error = str(exc)[:200]
-                    acc.cooldown_until = time.time() + 300
-                    save_config(cfg)
+                    err_s = str(exc)[:200]
+                    cd_ts = time.time() + 300
+
+                    def _mark_k_err(latest: RouterConfig, _name: str = acc.name, _err: str = err_s, _cd: float = cd_ts) -> None:
+                        a = find_kaggle_account(latest, _name)
+                        if a:
+                            a.last_error = _err
+                            a.cooldown_until = _cd
+
+                    update_config(_mark_k_err)
                     if account:
                         break
                     console.print("[yellow]↻ Failing over to next account / backend...[/yellow]")
@@ -395,9 +415,16 @@ def up(
                     return
                 except Exception as exc:
                     last_err = str(exc)
-                    cacc.cooldown_until = time.time() + 300
-                    cacc.last_error = str(exc)[:200]
-                    save_config(cfg)
+                    err_s = str(exc)[:200]
+                    cd_ts = time.time() + 300
+
+                    def _mark_c_err(latest: RouterConfig, _name: str = cacc.name, _err: str = err_s, _cd: float = cd_ts) -> None:
+                        a = find_colab_account(latest, _name)
+                        if a:
+                            a.last_error = _err
+                            a.cooldown_until = _cd
+
+                    update_config(_mark_c_err)
                     console.print(f"[red]✗ Colab ({cacc.name}) failed: {exc}[/red]")
                     if account:
                         break
@@ -499,7 +526,7 @@ def logs(
         if st.active and st.active.provider == "kaggle":
             p = LOGS_DIR / f"kaggle-{st.active.account_name}.log"
         elif st.active and st.active.provider == "colab":
-            p = LOGS_DIR / f"colab-tunnel-{load_config().colab_session_name}.log"
+            p = LOGS_DIR / f"colab-tunnel-{load_config().colab_session_name}-{st.active.account_name}.log"
         else:
             candidates = sorted(LOGS_DIR.glob("*.log"), key=lambda x: x.stat().st_mtime, reverse=True)
             if not candidates:
@@ -510,7 +537,7 @@ def logs(
         console.print(f"[yellow]File not found: {p}[/yellow]")
         return
     console.print(f"[dim]--- {p} ---[/dim]")
-    console.print("\n".join(p.read_text(errors="replace").splitlines()[-lines:]))
+    console.print("\n".join(p.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]))
 
 
 @app.command("proxy-serve", hidden=True)
@@ -564,6 +591,11 @@ def account_add(
     priority: int = typer.Option(100, "--priority", help="Tie-break priority (lower = first)."),
 ) -> None:
     """Authenticate and add a new Kaggle or Google Colab account to the pool."""
+    try:
+        name = validate_account_name(name)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
     cfg = load_config()
     if provider == "colab":
         if find_colab_account(cfg, name):
@@ -620,10 +652,15 @@ def account_remove(
     """Remove a Kaggle or Colab account from the pool config."""
     cfg = load_config()
     removed = False
+    removed_cache_keys: list[str] = []
     if provider in ("auto", "kaggle"):
         before = len(cfg.kaggle_accounts)
         cfg.kaggle_accounts = [a for a in cfg.kaggle_accounts if a.name != name]
-        removed = removed or len(cfg.kaggle_accounts) < before
+        if len(cfg.kaggle_accounts) < before:
+            removed = True
+            for ck in [k for k in cfg.kaggle_dataset_cache if parse_cache_key(k)[0] == name]:
+                del cfg.kaggle_dataset_cache[ck]
+                removed_cache_keys.append(ck)
     if provider in ("auto", "colab"):
         before = len(cfg.colab_accounts)
         cfg.colab_accounts = [a for a in cfg.colab_accounts if a.name != name]
@@ -633,20 +670,35 @@ def account_remove(
         raise typer.Exit(1)
     save_config(cfg)
     console.print(f"[green]✓ Account '{name}' removed from pool.[/green]")
+    if removed_cache_keys:
+        console.print(f"[dim]  Also removed scoped cache links: {', '.join(removed_cache_keys)}[/dim]")
 
 
 @account_app.command("toggle")
-def account_toggle(name: str = typer.Argument(...), enabled: bool = typer.Option(..., "--on/--off")) -> None:
-    """Enable or disable a Kaggle account in the pool."""
+def account_toggle(
+    name: str = typer.Argument(...),
+    enabled: bool = typer.Option(..., "--on/--off"),
+    provider: str = typer.Option("auto", "--provider", "-p", help="auto | kaggle | colab"),
+) -> None:
+    """Enable or disable a Kaggle or Colab account in the pool."""
     cfg = load_config()
-    acc = find_kaggle_account(cfg, name)
+    acc = None
+    label = ""
+    if provider in ("auto", "kaggle"):
+        acc = find_kaggle_account(cfg, name)
+        if acc:
+            label = "kaggle"
+    if acc is None and provider in ("auto", "colab"):
+        acc = find_colab_account(cfg, name)
+        if acc:
+            label = "colab"
     if not acc:
         console.print(f"[red]Account '{name}' not found.[/red]")
         raise typer.Exit(1)
     acc.enabled = enabled
     acc.cooldown_until = 0.0
     save_config(cfg)
-    console.print(f"[green]✓ Account '{name}' → {'enabled' if enabled else 'disabled'}.[/green]")
+    console.print(f"[green]✓ {label}/{name} → {'enabled' if enabled else 'disabled'}.[/green]")
 
 
 @account_app.command("strategy")
@@ -686,26 +738,44 @@ def config_show() -> None:
 
 @config_app.command("set")
 def config_set(key: str = typer.Argument(...), value: str = typer.Argument(...)) -> None:
-    """Update a scalar setting in config.json."""
+    """Update a scalar setting in config.json and reload the live proxy."""
+    protected = {"kaggle_accounts", "colab_accounts", "kaggle_dataset_cache"}
+    if key in protected:
+        console.print(f"[red]Use dedicated `account` / `cache` commands to edit '{key}'.[/red]")
+        raise typer.Exit(1)
     cfg = load_config()
     data = cfg.model_dump()
     if key not in data:
         console.print(f"[red]Unknown key '{key}'.[/red]")
         raise typer.Exit(1)
     cur = data[key]
-    if isinstance(cur, bool):
-        parsed = value.lower() in ("1", "true", "yes", "on")
-    elif isinstance(cur, int):
-        parsed = int(value)
-    elif isinstance(cur, float):
-        parsed = float(value)
-    elif isinstance(cur, list):
-        parsed = [x.strip() for x in value.split(",") if x.strip()]
-    else:
-        parsed = value
-    data[key] = parsed
-    save_config(RouterConfig.model_validate(data))
-    console.print(f"[green]✓ {key} = {parsed!r}[/green]")
+    try:
+        if isinstance(cur, bool):
+            parsed = value.lower() in ("1", "true", "yes", "on")
+        elif isinstance(cur, int):
+            parsed = int(value)
+        elif isinstance(cur, float):
+            parsed = float(value)
+        elif isinstance(cur, list):
+            parsed = [x.strip() for x in value.split(",") if x.strip()]
+        else:
+            parsed = value
+
+        if key in ("default_kaggle_model", "default_colab_model"):
+            get_model(str(parsed))
+        if key == "proxy_port" and not (1 <= int(parsed) <= 65535):
+            raise ValueError("proxy_port must be between 1 and 65535")
+
+        data[key] = parsed
+        new_cfg = RouterConfig.model_validate(data)
+    except Exception as exc:
+        console.print(f"[red]Invalid value for '{key}': {exc}[/red]")
+        raise typer.Exit(1)
+
+    save_config(new_cfg)
+    reloaded = reload_proxy_config(new_cfg)
+    note = " (proxy reloaded)" if reloaded else ""
+    console.print(f"[green]✓ {key} = {parsed!r}{note}[/green]")
 
 
 # --- Private Kaggle Dataset cache commands ---
@@ -753,7 +823,7 @@ def cache_link(
     cfg.kaggle_dataset_cache[store_key] = dataset_ref
     save_config(cfg)
     if scoped_account:
-        console.print(f"[green]✓ [{scoped_account}] {model_key} → {dataset_ref} (scoped to account '{scoped_account}')[/green]")
+        console.print(f"[green]✓ \\[{scoped_account}] {model_key} → {dataset_ref} (scoped to account '{scoped_account}')[/green]")
     else:
         console.print(
             f"[green]✓ {model_key} → {dataset_ref}[/green] "
@@ -775,7 +845,7 @@ def cache_remove(
             return
         del cfg.kaggle_dataset_cache[store_key]
         save_config(cfg)
-        console.print(f"[green]✓ Cache unlinked for [{account}] '{model_key}'.[/green]")
+        console.print(f"[green]✓ Cache unlinked for \\[{account}] '{model_key}'.[/green]")
         return
 
     if model_key in cfg.kaggle_dataset_cache:
@@ -789,7 +859,7 @@ def cache_remove(
         del cfg.kaggle_dataset_cache[matches[0]]
         save_config(cfg)
         acc_name, _ = parse_cache_key(matches[0])
-        console.print(f"[green]✓ Cache unlinked for [{acc_name}] '{model_key}'.[/green]")
+        console.print(f"[green]✓ Cache unlinked for \\[{acc_name}] '{model_key}'.[/green]")
         return
     if len(matches) > 1:
         accs = ", ".join(parse_cache_key(k)[0] or "?" for k in matches)
@@ -815,7 +885,7 @@ def cache_prepare(
     p = Path(out_dir)
     p.mkdir(parents=True, exist_ok=True)
     meta = {"title": slug, "id": f"{user}/{slug}", "licenses": [{"name": "other"}]}
-    (p / "dataset-metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
+    (p / "dataset-metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     console.print(f"[green]✓ Created {p / 'dataset-metadata.json'}[/green]")
     console.print(f"  1. Place files in [bold]{p}[/bold]: {', '.join([m.filename, *m.extra_files])}")
     console.print(f"  2. Upload (private): [cyan]kaggle datasets create -p {p}[/cyan]")

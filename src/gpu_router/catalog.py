@@ -149,7 +149,7 @@ MODELS: dict[str, ModelProfile] = {
 }
 
 DEFAULT_MODEL_FOR_TIER: dict[str, str] = {
-    "kaggle": "qwen4-35b",
+    "kaggle": "qwen3-coder-30b",
     "colab": "qwen38-27b-iq3",
 }
 

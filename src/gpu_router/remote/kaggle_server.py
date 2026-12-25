@@ -18,6 +18,7 @@ Features:
 
 from __future__ import annotations
 
+import hmac
 import http.client
 import json
 import os
@@ -25,7 +26,6 @@ import re
 import secrets
 import shutil
 import subprocess
-import sys
 import threading
 import time
 import urllib.request
@@ -263,14 +263,14 @@ def download_model_files(workdir: Path) -> Path:
 
 
 def filter_supported_args(args: list[str], help_text: str) -> list[str]:
-    """Keep only extra CLI flags supported by this llama-server build."""
+    """Keep only extra CLI flags supported by this llama-server build (token-boundary match)."""
     out: list[str] = []
     i = 0
     while i < len(args):
         tok = args[i]
         if tok.startswith("-"):
-            # check if flag token appears in help output
-            if tok in help_text:
+            pat = re.compile(rf"(?<![\w-]){re.escape(tok)}(?![\w-])")
+            if pat.search(help_text):
                 out.append(tok)
                 if i + 1 < len(args) and not args[i + 1].startswith("-"):
                     out.append(args[i + 1])
@@ -297,7 +297,7 @@ def wait_for_llama(proc: subprocess.Popen, log_path: Path, timeout_s: int = 360)
     while time.time() - t0 < timeout_s:
         if log_path.exists():
             try:
-                content = log_path.read_text(errors="replace")
+                content = log_path.read_text(encoding="utf-8", errors="replace")
                 if len(content) > last_pos:
                     chunk = content[last_pos:].strip()
                     last_pos = len(content)
@@ -308,7 +308,7 @@ def wait_for_llama(proc: subprocess.Popen, log_path: Path, timeout_s: int = 360)
                 pass
 
         if proc.poll() is not None:
-            tail = log_path.read_text(errors="replace")[-3000:] if log_path.exists() else ""
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-3000:] if log_path.exists() else ""
             raise RuntimeError(f"llama-server exited early (rc={proc.returncode}):\n{tail}")
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{LLAMA_PORT}/health", timeout=3) as resp:
@@ -318,7 +318,7 @@ def wait_for_llama(proc: subprocess.Popen, log_path: Path, timeout_s: int = 360)
         except Exception:
             pass
         time.sleep(3)
-    tail = log_path.read_text(errors="replace")[-3000:] if log_path.exists() else ""
+    tail = log_path.read_text(encoding="utf-8", errors="replace")[-3000:] if log_path.exists() else ""
     raise RuntimeError(f"llama-server timed out after {timeout_s}s:\n{tail}")
 
 
@@ -352,7 +352,7 @@ def smoke_tests(api_key: str, model_alias: str, llama_log: Path | None = None) -
     except Exception as exc:
         log(f"Smoke #1 text WARN: {exc}")
         if llama_log and llama_log.exists():
-            log("[llama tail]\n" + llama_log.read_text(errors="replace")[-1200:])
+            log("[llama tail]\n" + llama_log.read_text(encoding="utf-8", errors="replace")[-1200:])
 
     # 2. Tool-call JSON smoke test (critical for OpenCode)
     try:
@@ -400,15 +400,20 @@ class ControlProxyHandler(BaseHTTPRequestHandler):
     def _authorized(self) -> bool:
         expected = _RUNTIME["api_key"]
         auth = self.headers.get("Authorization", "")
-        return auth == f"Bearer {expected}"
+        return bool(expected) and hmac.compare_digest(auth, f"Bearer {expected}")
 
     def _send_json(self, code: int, obj: dict) -> None:
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.close_connection = True
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _handle_control(self) -> bool:
         if self.path == "/__control/status" and self.command == "GET":
@@ -493,9 +498,8 @@ class ControlProxyHandler(BaseHTTPRequestHandler):
                 self.send_header(hk, hv)
             if is_sse:
                 self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "close")
-            else:
-                self.send_header("Connection", "close")
+            self.send_header("Connection", "close")
+            self.close_connection = True
             self.end_headers()
 
             while True:
@@ -507,7 +511,7 @@ class ControlProxyHandler(BaseHTTPRequestHandler):
                 if is_inference:
                     with _STATE_LOCK:
                         _RUNTIME["last_request_at"] = time.time()
-        except BrokenPipeError:
+        except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as exc:
             try:
@@ -531,25 +535,32 @@ class ControlProxyHandler(BaseHTTPRequestHandler):
 
 
 def start_tunnel(cf_bin: Path, log_path: Path, timeout_s: int = 90) -> tuple[subprocess.Popen, str]:
-    log_path.write_text("")
-    f = open(log_path, "w")
-    proc = subprocess.Popen(
-        [str(cf_bin), "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{CONTROL_PORT}"],
-        stdout=f,
-        stderr=subprocess.STDOUT,
-    )
+    log_path.write_text("", encoding="utf-8")
+    f = open(log_path, "w", encoding="utf-8")
+    try:
+        proc = subprocess.Popen(
+            [str(cf_bin), "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{CONTROL_PORT}"],
+            stdout=f,
+            stderr=subprocess.STDOUT,
+        )
+    finally:
+        f.close()
     pattern = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
     t0 = time.time()
     while time.time() - t0 < timeout_s:
         if proc.poll() is not None:
-            txt = log_path.read_text(errors="replace")[-2000:]
+            txt = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
             raise RuntimeError(f"cloudflared exited early (rc={proc.returncode}):\n{txt}")
-        txt = log_path.read_text(errors="replace")
+        txt = log_path.read_text(encoding="utf-8", errors="replace")
         m = pattern.search(txt)
         if m:
             return proc, m.group(0)
         time.sleep(1)
     proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
     raise RuntimeError("cloudflared URL not found")
 
 
@@ -628,8 +639,11 @@ def main() -> None:
         cmd += filter_supported_args(list(extra_args), help_text)
 
     log(f"Launching llama-server: {' '.join(cmd)}")
-    llama_f = open(llama_log, "w")
-    llama_proc = subprocess.Popen(cmd, env=make_llama_env(llama_bin), stdout=llama_f, stderr=subprocess.STDOUT)
+    llama_f = open(llama_log, "w", encoding="utf-8")
+    try:
+        llama_proc = subprocess.Popen(cmd, env=make_llama_env(llama_bin), stdout=llama_f, stderr=subprocess.STDOUT)
+    finally:
+        llama_f.close()
 
     httpd = ThreadingHTTPServer(("127.0.0.1", CONTROL_PORT), ControlProxyHandler)
     httpd_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -649,7 +663,7 @@ def main() -> None:
 
         while time.time() < deadline and not _SHUTDOWN_EVENT.is_set():
             if llama_proc.poll() is not None:
-                tail = llama_log.read_text(errors="replace")[-3000:]
+                tail = llama_log.read_text(encoding="utf-8", errors="replace")[-3000:]
                 raise RuntimeError(f"llama-server exited unexpectedly (rc={llama_proc.returncode}):\n{tail}")
             if cf_proc.poll() is not None:
                 log("cloudflared dropped; restarting tunnel...")
@@ -665,7 +679,7 @@ def main() -> None:
             if time.time() - last_hb >= 300:
                 log(f"Heartbeat | reqs={reqs} | idle={int(idle_s)}s/{int(idle_limit_s)}s | {tunnel_url}")
                 last_hb = time.time()
-            time.sleep(2)
+            _SHUTDOWN_EVENT.wait(2)
         log("Shutdown complete.")
     finally:
         httpd.shutdown()

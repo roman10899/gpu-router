@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 from contextlib import contextmanager
 from pathlib import Path
@@ -21,11 +22,65 @@ from gpu_router.platform_utils import (
 
 CONFIG_DIR = default_config_dir()
 CONFIG_PATH = CONFIG_DIR / "config.json"
+CONFIG_LOCK_PATH = CONFIG_DIR / "config.lock"
 STATE_PATH = CONFIG_DIR / "state.json"
 STATE_LOCK_PATH = CONFIG_DIR / "state.lock"
 KAGGLE_ACCOUNTS_DIR = CONFIG_DIR / "kaggle"
 COLAB_ACCOUNTS_DIR = CONFIG_DIR / "colab"
 LOGS_DIR = CONFIG_DIR / "logs"
+
+ACCOUNT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+
+
+def validate_account_name(name: str) -> str:
+    """Validate short account labels to prevent path traversal and invalid filenames."""
+    clean = name.strip()
+    if not ACCOUNT_NAME_RE.match(clean):
+        raise ValueError(
+            f"Invalid account name '{name}'. Use 1-32 chars: letters, digits, '-' or '_', starting with letter/digit."
+        )
+    return clean
+
+
+def strip_jsonc(raw: str) -> str:
+    """Strip // and /* */ comments and trailing commas from JSONC text safely."""
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    in_str = False
+    while i < n:
+        ch = raw[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(raw[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "/":
+            i += 2
+            while i < n and raw[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (raw[i] == "*" and raw[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    cleaned = "".join(out)
+    # Remove trailing commas before } or ] outside strings
+    return re.sub(r",(\s*[}\]])", r"\1", cleaned)
 
 
 class KaggleAccount(BaseModel):
@@ -64,7 +119,7 @@ class RouterConfig(BaseModel):
     max_session_hours: float = 11.5
     min_kaggle_hours: float = 0.25
     kaggle_selection_strategy: Literal["most_remaining", "soonest_refresh", "priority"] = "most_remaining"
-    default_kaggle_model: str = "qwen4-35b"
+    default_kaggle_model: str = "qwen3-coder-30b"
     default_colab_model: str = "qwen38-27b-iq3"
     kaggle_kernel_slug: str = "gpu-router-2t4"
     colab_session_name: str = "gpu-router-t4"
@@ -113,6 +168,13 @@ def ensure_dirs() -> None:
 
 
 @contextmanager
+def config_lock() -> Iterator[None]:
+    ensure_dirs()
+    with file_lock(CONFIG_LOCK_PATH):
+        yield
+
+
+@contextmanager
 def state_lock() -> Iterator[None]:
     ensure_dirs()
     with file_lock(STATE_LOCK_PATH):
@@ -131,7 +193,7 @@ def detect_default_kaggle_username(cfg_dir: Path) -> str:
     kj = cfg_dir / "kaggle.json"
     if kj.exists():
         try:
-            d = json.loads(kj.read_text())
+            d = json.loads(kj.read_text(encoding="utf-8"))
             if d.get("username"):
                 return str(d["username"]).strip()
         except Exception:
@@ -139,10 +201,9 @@ def detect_default_kaggle_username(cfg_dir: Path) -> str:
     return ""
 
 
-def load_config() -> RouterConfig:
-    ensure_dirs()
+def _read_config_unlocked() -> tuple[RouterConfig, bool]:
     if CONFIG_PATH.exists():
-        raw = json.loads(CONFIG_PATH.read_text())
+        raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         cfg = RouterConfig.model_validate(raw)
         changed = False
     else:
@@ -171,20 +232,38 @@ def load_config() -> RouterConfig:
                 )
             )
             changed = True
-    if changed:
-        save_config(cfg)
-    return cfg
+    return cfg, changed
+
+
+def load_config() -> RouterConfig:
+    ensure_dirs()
+    with config_lock():
+        cfg, changed = _read_config_unlocked()
+        if changed:
+            _atomic_write_json(CONFIG_PATH, cfg.model_dump())
+        return cfg
 
 
 def save_config(cfg: RouterConfig) -> None:
     ensure_dirs()
-    _atomic_write_json(CONFIG_PATH, cfg.model_dump())
+    with config_lock():
+        _atomic_write_json(CONFIG_PATH, cfg.model_dump())
+
+
+def update_config(fn: Callable[[RouterConfig], None]) -> RouterConfig:
+    """Atomically read-modify-write config.json under an exclusive file lock."""
+    ensure_dirs()
+    with config_lock():
+        cfg, _ = _read_config_unlocked()
+        fn(cfg)
+        _atomic_write_json(CONFIG_PATH, cfg.model_dump())
+        return cfg
 
 
 def _read_state_unlocked() -> RouterState:
     if STATE_PATH.exists():
         try:
-            return RouterState.model_validate(json.loads(STATE_PATH.read_text()))
+            return RouterState.model_validate(json.loads(STATE_PATH.read_text(encoding="utf-8")))
         except Exception:
             pass
     return RouterState()
@@ -263,15 +342,16 @@ def resolve_openrouter_api_key(cfg: RouterConfig) -> str:
     if env_val:
         return env_val
     oc_dir = default_opencode_config_dir()
-    for p in (oc_dir / "config.json", oc_dir / "opencode.json"):
+    for p in (oc_dir / "opencode.jsonc", oc_dir / "opencode.json", oc_dir / "config.json"):
         if p.exists():
             try:
-                data = json.loads(p.read_text())
+                raw = p.read_text(encoding="utf-8").strip()
+                data = json.loads(strip_jsonc(raw)) if raw else {}
+                or_prov = (data.get("providers") or {}).get("openrouter") or {}
                 key = (
-                    data.get("providers", {})
-                    .get("openrouter", {})
-                    .get("options", {})
-                    .get("apiKey", "")
+                    (or_prov.get("settings") or {}).get("apiKey")
+                    or (or_prov.get("options") or {}).get("apiKey")
+                    or ""
                 )
                 if key and not str(key).startswith("{env:"):
                     return str(key).strip()

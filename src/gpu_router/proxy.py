@@ -12,6 +12,7 @@ Optimizations:
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import signal
@@ -36,12 +37,14 @@ from gpu_router.backends.openrouter_backend import build_openrouter_upstream
 from gpu_router.catalog import get_model
 from gpu_router.config import (
     LOGS_DIR,
+    STATE_PATH,
     ActiveUpstream,
     RouterConfig,
+    RouterState,
     find_kaggle_account,
     load_config,
     load_state,
-    save_config,
+    update_config,
     update_state,
 )
 from gpu_router.platform_utils import is_pid_alive, spawn_detached_kwargs, terminate_pid
@@ -51,7 +54,58 @@ _METRICS_LOCK = threading.Lock()
 _ROTATE_LOCK = threading.Lock()
 _ROTATE_CANCEL = threading.Event()
 _ROTATING = threading.Event()
+_STATE_CACHE_LOCK = threading.Lock()
+_STATE_CACHE: dict[str, object] = {"mtime_ns": -1, "state": None}
 _MEM_METRICS = {"total_requests": 0, "last_request_at": 0.0, "dirty": False}
+
+
+def _get_cached_state() -> RouterState:
+    """Load state.json with mtime_ns caching to avoid locking on every HTTP request."""
+    try:
+        mtime_ns = STATE_PATH.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = -1
+    with _STATE_CACHE_LOCK:
+        if mtime_ns != -1 and mtime_ns == _STATE_CACHE["mtime_ns"] and _STATE_CACHE["state"] is not None:
+            return _STATE_CACHE["state"]  # type: ignore[return-value]
+    st = load_state()
+    with _STATE_CACHE_LOCK:
+        _STATE_CACHE["mtime_ns"] = mtime_ns
+        _STATE_CACHE["state"] = st
+    return st
+
+
+def _rewrite_model(body: bytes, target_model: str) -> bytes:
+    if not body or not target_model:
+        return body
+    try:
+        obj = json.loads(body)
+        if isinstance(obj, dict) and "model" in obj:
+            obj["model"] = target_model
+            return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    except Exception:
+        pass
+    return body
+
+
+def _read_request_body(headers, rfile) -> bytes:
+    te = (headers.get("Transfer-Encoding") or "").lower()
+    if "chunked" in te:
+        chunks: list[bytes] = []
+        while True:
+            size_line = rfile.readline().strip()
+            if not size_line:
+                break
+            chunk_size = int(size_line.split(b";", 1)[0], 16)
+            if chunk_size == 0:
+                # Consume trailing CRLF after terminating chunk
+                rfile.readline()
+                break
+            chunks.append(rfile.read(chunk_size))
+            rfile.read(2)  # CRLF
+        return b"".join(chunks)
+    content_len = int(headers.get("Content-Length") or 0)
+    return rfile.read(content_len) if content_len > 0 else b""
 
 
 def _rotate_kaggle_if_low(
@@ -89,9 +143,21 @@ def _rotate_kaggle_if_low(
     )
     r_evt.set()
     try:
-        cur_acc.cooldown_until = time.time() + 1800
-        save_config(cfg)
-        stop_kaggle_remote(active)
+        cooldown_ts = time.time() + 1800
+
+        def _set_cd(latest: RouterConfig) -> None:
+            acc = find_kaggle_account(latest, cur_acc.name)
+            if acc:
+                acc.cooldown_until = cooldown_ts
+
+        update_config(_set_cd)
+        stopped_ok = stop_kaggle_remote(active)
+        if not stopped_ok:
+            print(
+                f"[proxy] Warning: old Kaggle kernel {active.kernel_id} did not ack shutdown; "
+                f"it will auto-stop after idle_minutes.",
+                flush=True,
+            )
         # Drop active temporarily so OpenCode flows via OpenRouter :free during warmup
         update_state(lambda s: setattr(s, "active", None))
         if c_evt.is_set():
@@ -122,19 +188,6 @@ def _rotate_kaggle_if_low(
         return False
     finally:
         r_evt.clear()
-
-
-def _rewrite_model(body: bytes, target_model: str) -> bytes:
-    if not body or not target_model:
-        return body
-    try:
-        obj = json.loads(body)
-        if isinstance(obj, dict) and "model" in obj:
-            obj["model"] = target_model
-            return json.dumps(obj).encode()
-    except Exception:
-        pass
-    return body
 
 
 def _make_shared_client() -> httpx.Client:
@@ -233,11 +286,15 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
             if not cfg.require_proxy_auth:
                 return True
             auth = self.headers.get("Authorization", "")
-            return auth == f"Bearer {cfg.proxy_api_key}"
+            return hmac.compare_digest(auth, f"Bearer {cfg.proxy_api_key}")
 
         def _get_target_url(self, upstream: ActiveUpstream, path: str) -> str:
             base = upstream.url.rstrip("/")
             if upstream.provider == "openrouter":
+                if base.endswith("/api/v1"):
+                    base = base[:-7]
+                elif base.endswith("/api"):
+                    base = base[:-4]
                 if path.startswith("/v1/"):
                     return f"{base}/api{path}"
                 return f"{base}/api/v1{path}"
@@ -246,7 +303,7 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
         def _handle_meta(self) -> bool:
             cfg = cfg_ref["cfg"]
             if self.path == "/health" and self.command == "GET":
-                st = load_state()
+                st = _get_cached_state()
                 self._send_json(
                     200,
                     {
@@ -257,7 +314,7 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
                 return True
 
             if self.path == "/__router/status" and self.command == "GET":
-                st = load_state()
+                st = _get_cached_state()
                 with _METRICS_LOCK:
                     pending = _MEM_METRICS["total_requests"]
                 self._send_json(
@@ -292,7 +349,7 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
                 return True
 
             if self.path == "/v1/models" and self.command == "GET":
-                st = load_state()
+                st = _get_cached_state()
                 active = st.active
                 self._send_json(
                     200,
@@ -315,7 +372,7 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
             return {
                 "Authorization": f"Bearer {fb.api_key}",
                 "Content-Type": self.headers.get("Content-Type", "application/json"),
-                "HTTP-Referer": "https://github.com/gpu-router",
+                "HTTP-Referer": "https://github.com/roman10899/gpu-router",
                 "X-Title": "gpu-router",
             }
 
@@ -328,7 +385,7 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
                 self._send_json(401, {"error": {"message": "Invalid proxy API key", "type": "unauthorized"}})
                 return
 
-            st = load_state()
+            st = _get_cached_state()
             upstream = st.active or build_openrouter_upstream(cfg)
             if upstream is None:
                 self._send_json(
@@ -342,15 +399,15 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
                 )
                 return
 
-            content_len = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(content_len) if content_len > 0 else b""
+            body = _read_request_body(self.headers, self.rfile)
             if body and self.command == "POST":
                 body = _rewrite_model(body, upstream.model_alias)
 
-            fwd_headers = {
-                "Authorization": f"Bearer {upstream.api_key}",
-                "Content-Type": self.headers.get("Content-Type", "application/json"),
-            }
+            fwd_headers = {"Authorization": f"Bearer {upstream.api_key}"}
+            if self.headers.get("Content-Type"):
+                fwd_headers["Content-Type"] = self.headers["Content-Type"]
+            elif self.command == "POST":
+                fwd_headers["Content-Type"] = "application/json"
             if upstream.provider == "openrouter":
                 fwd_headers = self._fallback_headers(upstream)
 
@@ -365,6 +422,10 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
                     if resp.status_code in (502, 503, 504) and upstream.provider != "openrouter" and cfg.auto_failover:
                         fb = build_openrouter_upstream(cfg)
                         if fb is not None:
+                            print(
+                                f"[proxy] Failover {upstream.provider} ({resp.status_code}) -> openrouter/{fb.model_alias}",
+                                flush=True,
+                            )
                             fb_body = _rewrite_model(body, fb.model_alias)
                             with shared_client.stream(
                                 self.command,
@@ -379,6 +440,10 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
                 if upstream.provider != "openrouter" and cfg.auto_failover:
                     fb = build_openrouter_upstream(cfg)
                     if fb is not None:
+                        print(
+                            f"[proxy] Failover {upstream.provider} ({type(exc).__name__}) -> openrouter/{fb.model_alias}",
+                            flush=True,
+                        )
                         try:
                             fb_body = _rewrite_model(body, fb.model_alias)
                             with shared_client.stream(
@@ -400,8 +465,13 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
             self.send_response(resp.status_code)
             ctype = resp.headers.get("content-type", "application/json")
             self.send_header("Content-Type", ctype)
-            if "text/event-stream" in ctype.lower():
+            is_sse = "text/event-stream" in ctype.lower()
+            if is_sse:
                 self.send_header("Cache-Control", "no-cache")
+            else:
+                clen = resp.headers.get("content-length")
+                if clen and "content-encoding" not in resp.headers:
+                    self.send_header("Content-Length", clen)
             self.send_header("Connection", "close")
             self.close_connection = True
             self.end_headers()
@@ -509,6 +579,18 @@ def reset_rotation_cancel(cfg: RouterConfig) -> None:
         )
     except Exception:
         pass
+
+
+def reload_proxy_config(cfg: RouterConfig) -> bool:
+    """Notify the running local proxy to reload config.json immediately."""
+    try:
+        r = httpx.post(
+            f"http://{cfg.proxy_host}:{cfg.proxy_port}/__router/reload",
+            timeout=1.5,
+        )
+        return r.status_code == 200
+    except Exception:
+        return False
 
 
 def stop_proxy(cfg: RouterConfig) -> bool:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -18,7 +17,14 @@ import httpx
 
 from gpu_router.backends import QuotaInfo
 from gpu_router.catalog import ModelProfile
-from gpu_router.config import ActiveUpstream, KaggleAccount, RouterConfig, LOGS_DIR, get_cached_dataset, save_config
+from gpu_router.config import (
+    ActiveUpstream,
+    KaggleAccount,
+    RouterConfig,
+    LOGS_DIR,
+    get_cached_dataset,
+    update_config,
+)
 from gpu_router.platform_utils import find_cli, is_pid_alive, spawn_detached_kwargs, terminate_pid
 
 REMOTE_SCRIPT_PATH = Path(__file__).resolve().parent.parent / "remote" / "kaggle_server.py"
@@ -45,7 +51,7 @@ def get_account_username(account: KaggleAccount) -> str:
     kj = cfg_dir / "kaggle.json"
     if kj.exists():
         try:
-            d = json.loads(kj.read_text())
+            d = json.loads(kj.read_text(encoding="utf-8"))
             if d.get("username"):
                 return str(d["username"]).strip()
         except Exception:
@@ -70,41 +76,76 @@ def _parse_hours(val: str) -> float:
     return float(m.group(1)) if m else 0.0
 
 
+def parse_kaggle_quota_output(stdout: str, account_name: str, username: str = "") -> QuotaInfo:
+    """Parse `kaggle quota --format json` output, falling back to table format."""
+    text = stdout.strip()
+    if text.startswith("["):
+        try:
+            items = json.loads(text)
+            for item in items:
+                if str(item.get("resource", "")).upper() == "GPU":
+                    return QuotaInfo(
+                        provider="kaggle",
+                        account=account_name,
+                        username=username,
+                        used_hours=_parse_hours(str(item.get("used", "0"))),
+                        remaining_hours=_parse_hours(str(item.get("remaining", "0"))),
+                        total_hours=_parse_hours(str(item.get("total", "0"))),
+                        refresh_at=str(item.get("refreshAt", "")),
+                        ok=True,
+                    )
+        except Exception:
+            pass
+
+    for line in stdout.splitlines():
+        if line.strip().startswith("GPU"):
+            parts = line.split()
+            if len(parts) >= 5:
+                return QuotaInfo(
+                    provider="kaggle",
+                    account=account_name,
+                    username=username,
+                    used_hours=_parse_hours(parts[1]),
+                    remaining_hours=_parse_hours(parts[2]),
+                    total_hours=_parse_hours(parts[3]),
+                    refresh_at=parts[4],
+                    ok=True,
+                )
+    return QuotaInfo(
+        provider="kaggle",
+        account=account_name,
+        username=username,
+        ok=False,
+        error=f"GPU line not found in quota output: {text[:120]}",
+    )
+
+
 def fetch_account_quota(account: KaggleAccount) -> QuotaInfo:
     try:
         username = get_account_username(account)
         res = subprocess.run(
-            [_kaggle_bin(), "quota"],
+            [_kaggle_bin(), "quota", "--format", "json"],
             env=_account_env(account),
             capture_output=True,
             text=True,
             timeout=25,
         )
         if res.returncode != 0:
-            err = (res.stderr or res.stdout).strip()[:200]
-            return QuotaInfo(provider="kaggle", account=account.name, username=username, ok=False, error=err)
+            # Older kaggle CLI versions may not support --format json
+            err_msg = (res.stderr or res.stdout).strip()
+            if "--format" in err_msg or "unrecognized arguments" in err_msg.lower():
+                res = subprocess.run(
+                    [_kaggle_bin(), "quota"],
+                    env=_account_env(account),
+                    capture_output=True,
+                    text=True,
+                    timeout=25,
+                )
+            if res.returncode != 0:
+                err = (res.stderr or res.stdout).strip()[:200]
+                return QuotaInfo(provider="kaggle", account=account.name, username=username, ok=False, error=err)
 
-        for line in res.stdout.splitlines():
-            if line.strip().startswith("GPU"):
-                parts = line.split()
-                if len(parts) >= 5:
-                    return QuotaInfo(
-                        provider="kaggle",
-                        account=account.name,
-                        username=username,
-                        used_hours=_parse_hours(parts[1]),
-                        remaining_hours=_parse_hours(parts[2]),
-                        total_hours=_parse_hours(parts[3]),
-                        refresh_at=parts[4],
-                        ok=True,
-                    )
-        return QuotaInfo(
-            provider="kaggle",
-            account=account.name,
-            username=username,
-            ok=False,
-            error=f"GPU line not found in quota output: {res.stdout.strip()[:120]}",
-        )
+        return parse_kaggle_quota_output(res.stdout, account.name, username=username)
     except Exception as exc:
         return QuotaInfo(provider="kaggle", account=account.name, ok=False, error=str(exc))
 
@@ -116,18 +157,22 @@ def fetch_all_quotas(cfg: RouterConfig) -> list[QuotaInfo]:
         results = list(pool.map(fetch_account_quota, cfg.kaggle_accounts))
 
     by_name = {q.account: q for q in results}
-    for acc in cfg.kaggle_accounts:
-        q = by_name.get(acc.name)
-        if q and q.ok:
-            if q.username:
-                acc.username = q.username
-            acc.last_remaining_hours = q.remaining_hours
-            acc.last_total_hours = q.total_hours
-            acc.last_refresh_at = q.refresh_at
-            acc.last_error = ""
-        elif q:
-            acc.last_error = q.error
-    save_config(cfg)
+
+    def _apply(latest: RouterConfig) -> None:
+        for acc in latest.kaggle_accounts:
+            q = by_name.get(acc.name)
+            if q and q.ok:
+                if q.username:
+                    acc.username = q.username
+                acc.last_remaining_hours = q.remaining_hours
+                acc.last_total_hours = q.total_hours
+                acc.last_refresh_at = q.refresh_at
+                acc.last_error = ""
+            elif q:
+                acc.last_error = q.error
+
+    updated = update_config(_apply)
+    cfg.kaggle_accounts = updated.kaggle_accounts
     return results
 
 
@@ -147,8 +192,13 @@ def select_best_account(
     if not candidates:
         return None, None
 
-    quotas = fetch_all_quotas(cfg)
-    qmap = {q.account: q for q in quotas}
+    # Only query the preferred candidate(s) instead of the entire pool
+    if preferred_name and len(candidates) == 1:
+        q = fetch_account_quota(candidates[0])
+        qmap = {q.account: q}
+    else:
+        quotas = fetch_all_quotas(cfg)
+        qmap = {q.account: q for q in quotas}
 
     eligible: list[tuple[KaggleAccount, QuotaInfo]] = []
     for acc in candidates:
@@ -172,11 +222,22 @@ def _stream_pid_file(account_name: str) -> Path:
     return LOGS_DIR / f"kaggle-stream-{account_name}.pid"
 
 
+def read_log_tail(log_path: Path, max_bytes: int = 65536) -> str:
+    """Read up to the last `max_bytes` of a UTF-8 log file in O(1) memory."""
+    if not log_path.exists():
+        return ""
+    size = log_path.stat().st_size
+    with open(log_path, "rb") as fh:
+        if size > max_bytes:
+            fh.seek(size - max_bytes)
+        return fh.read().decode("utf-8", errors="replace")
+
+
 def stop_kaggle_log_stream(account_name: str) -> None:
     pf = _stream_pid_file(account_name)
     if pf.exists():
         try:
-            terminate_pid(int(pf.read_text().strip()))
+            terminate_pid(int(pf.read_text(encoding="utf-8").strip()))
         except Exception:
             pass
         pf.unlink(missing_ok=True)
@@ -189,23 +250,25 @@ def ensure_kaggle_log_stream(account: KaggleAccount, kernel_id: str) -> Path:
     pf = _stream_pid_file(account.name)
     if pf.exists():
         try:
-            if is_pid_alive(int(pf.read_text().strip())):
+            if is_pid_alive(int(pf.read_text(encoding="utf-8").strip())):
                 return log_file  # already running
         except Exception:
             pass
         pf.unlink(missing_ok=True)
 
     log_fh = open(log_file, "a", encoding="utf-8")
-    proc = subprocess.Popen(
-        [_kaggle_bin(), "kernels", "logs", kernel_id, "-f"],
-        env=_account_env(account),
-        stdout=log_fh,
-        stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL,
-        **spawn_detached_kwargs(),
-    )
-    log_fh.close()
-    pf.write_text(str(proc.pid))
+    try:
+        proc = subprocess.Popen(
+            [_kaggle_bin(), "kernels", "logs", kernel_id, "-f"],
+            env=_account_env(account),
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            **spawn_detached_kwargs(),
+        )
+    finally:
+        log_fh.close()
+    pf.write_text(str(proc.pid), encoding="utf-8")
     return log_file
 
 
@@ -237,7 +300,7 @@ def stage_kernel_dir(
         "kernel_sources": [],
         "model_sources": [],
     }
-    (dst_dir / "kernel-metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
+    (dst_dir / "kernel-metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
     remote_cfg = {
         "model_key": model.key,
@@ -253,7 +316,7 @@ def stage_kernel_dir(
         "max_hours": max_hours,
         "account_name": account_name,
     }
-    script_src = REMOTE_SCRIPT_PATH.read_text()
+    script_src = REMOTE_SCRIPT_PATH.read_text(encoding="utf-8")
     cfg_block = f'CFG_JSON = """\n{json.dumps(remote_cfg, indent=2)}\n"""'
     patched = re.sub(
         r'CFG_JSON\s*=\s*"""[\s\S]*?"""',
@@ -261,7 +324,7 @@ def stage_kernel_dir(
         script_src,
         count=1,
     )
-    (dst_dir / "server.py").write_text(patched)
+    (dst_dir / "server.py").write_text(patched, encoding="utf-8")
     return kernel_id
 
 
@@ -321,7 +384,7 @@ def start_kaggle(
 
     stop_kaggle_log_stream(account.name)
     log_file = LOGS_DIR / f"kaggle-{account.name}.log"
-    log_file.write_text("")
+    log_file.write_text("", encoding="utf-8")
     ensure_kaggle_log_stream(account, kernel_id)
 
     t0 = time.time()
@@ -351,7 +414,7 @@ def start_kaggle(
                     f"(remote idle auto-stop remains active; cancel manually at https://www.kaggle.com/code/{kernel_id})."
                 )
 
-            txt = log_file.read_text(errors="replace")
+            txt = read_log_tail(log_file, max_bytes=131072)
             m = re.search(r"=== GPU_ROUTER_READY ===\s*(\{.*?\})\s*=== END_GPU_ROUTER_READY ===", txt, re.S)
             if m:
                 payload = json.loads(m.group(1))
@@ -374,8 +437,9 @@ def start_kaggle(
                 keep_stream = True  # Keep live log stream running so URL rotations sync automatically!
                 return upstream
 
-            # Fail fast if the remote script crashed before printing GPU_ROUTER_READY
-            if "Traceback (most recent call last):" in txt or "[NbConvertApp] Writing" in txt:
+            # Fail fast only on real pre-smoke crashes (never false-positive on non-fatal smoke-test output)
+            in_smoke = "Smoke #" in txt or "llama-server healthy" in txt
+            if "[NbConvertApp] Writing" in txt or (not in_smoke and "Traceback (most recent call last):" in txt):
                 tail = "\n".join(txt.splitlines()[-30:])
                 raise RuntimeError(f"Kaggle kernel crashed before ready:\n{tail}")
 
@@ -383,7 +447,7 @@ def start_kaggle(
             alive = False
             if pf.exists():
                 try:
-                    alive = is_pid_alive(int(pf.read_text().strip()))
+                    alive = is_pid_alive(int(pf.read_text(encoding="utf-8").strip()))
                 except Exception:
                     alive = False
                 if not alive:
@@ -411,7 +475,7 @@ def start_kaggle(
             else:
                 time.sleep(3)
 
-        tail = "\n".join(log_file.read_text(errors="replace").splitlines()[-30:])
+        tail = "\n".join(read_log_tail(log_file, max_bytes=32768).splitlines()[-30:])
         raise TimeoutError(f"Kaggle kernel {kernel_id} timed out after {timeout_s}s:\n{tail}")
     finally:
         if not keep_stream:
@@ -452,11 +516,11 @@ def get_kaggle_remote_status(active: ActiveUpstream) -> dict | None:
 
 
 def parse_latest_ready_from_log(log_path: Path) -> dict | None:
-    """Return the most recent GPU_ROUTER_READY JSON block (handles cloudflared URL rotations)."""
+    """Return the most recent GPU_ROUTER_READY JSON block (tail-reads last 64 KB)."""
     if not log_path.exists():
         return None
     try:
-        txt = log_path.read_text(errors="replace")
+        txt = read_log_tail(log_path, max_bytes=65536)
         matches = re.findall(
             r"=== GPU_ROUTER_READY ===\s*(\{.*?\})\s*=== END_GPU_ROUTER_READY ===",
             txt,

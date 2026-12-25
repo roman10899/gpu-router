@@ -273,7 +273,7 @@ def test_rotation_cancellation() -> None:
         with (
             patch("gpu_router.proxy.fetch_account_quota", return_value=low_q),
             patch("gpu_router.proxy.select_best_account", return_value=(cfg.kaggle_accounts[1], high_q)),
-            patch("gpu_router.proxy.save_config"),
+            patch("gpu_router.proxy.update_config"),
             patch("gpu_router.proxy.stop_kaggle_remote") as m_stop,
             patch("gpu_router.proxy.start_kaggle", side_effect=StartCancelled("aborted")) as m_start,
         ):
@@ -306,6 +306,179 @@ def test_rotation_cancellation() -> None:
     print("PASS: Mid-session quota rotation cancellation & HTTP endpoints")
 
 
+def test_openrouter_url_and_unicode_rewrite() -> None:
+    from gpu_router.backends.openrouter_backend import build_openrouter_upstream
+    from gpu_router.proxy import _rewrite_model
+
+    cfg = RouterConfig(openrouter_base_url="https://openrouter.ai/api/v1")
+    with patch("gpu_router.backends.openrouter_backend.resolve_openrouter_api_key", return_value="sk-or-test"):
+        up = build_openrouter_upstream(cfg)
+    assert up is not None and up.url == "https://openrouter.ai", f"Unexpected base URL: {up.url}"
+    client = _make_shared_client()
+    H = _make_handler({"cfg": cfg}, client)
+    h = object.__new__(H)
+    assert h._get_target_url(up, "/v1/chat/completions") == "https://openrouter.ai/api/v1/chat/completions"
+    assert h._get_target_url(up, "/chat/completions") == "https://openrouter.ai/api/v1/chat/completions"
+    client.close()
+
+    # Non-ASCII payload must stay UTF-8 (not inflated to \uXXXX escapes)
+    raw = json.dumps({"model": "uncensored", "text": "hello-üñîçødé"}, ensure_ascii=False).encode("utf-8")
+    out = _rewrite_model(raw, "target-model")
+    assert "hello-üñîçødé".encode("utf-8") in out
+    assert json.loads(out)["model"] == "target-model"
+    print("PASS: OpenRouter URL resolution (/api/v1, no doubling) + UTF-8 payload rewrite")
+
+
+def test_jsonc_and_opencode_key_resolution() -> None:
+    import os
+    from gpu_router.config import resolve_openrouter_api_key, strip_jsonc
+
+    raw_jsonc = """
+    {
+      // OpenCode JSONC comment with URL https://example.com
+      "$schema": "https://opencode.ai/config.json",
+      /* block comment */
+      "providers": {
+        "openrouter": {
+          "settings": { "apiKey": "sk-test-jsonc", },
+        },
+      },
+    }
+    """
+    parsed = json.loads(strip_jsonc(raw_jsonc))
+    assert parsed["providers"]["openrouter"]["settings"]["apiKey"] == "sk-test-jsonc"
+    assert parsed["$schema"] == "https://opencode.ai/config.json"
+
+    with tempfile.TemporaryDirectory() as td:
+        oc_dir = Path(td) / "opencode"
+        oc_dir.mkdir()
+        (oc_dir / "opencode.jsonc").write_text(raw_jsonc, encoding="utf-8")
+        old_xdg = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_CONFIG_HOME"] = td
+        try:
+            cfg = RouterConfig()
+            with patch.dict(os.environ, {cfg.openrouter_api_key_env: ""}):
+                assert resolve_openrouter_api_key(cfg) == "sk-test-jsonc"
+                # register_opencode_provider must handle comments cleanly without crashing
+                path = register_opencode_provider(cfg, set_default=True)
+                assert path == oc_dir / "opencode.jsonc"
+                st = get_opencode_status(cfg)
+                assert st["registered"] is True and st["is_default"] is True
+                unset_opencode_default()
+                assert get_opencode_status(cfg)["is_default"] is False
+        finally:
+            if old_xdg is None:
+                os.environ.pop("XDG_CONFIG_HOME", None)
+            else:
+                os.environ["XDG_CONFIG_HOME"] = old_xdg
+    print("PASS: JSONC comments/trailing commas + OpenRouter settings.apiKey resolution")
+
+
+def test_colab_keyring_slot_isolation() -> None:
+    from gpu_router.backends import colab_backend as cb
+
+    store: dict[tuple[str, str], str] = {
+        (cb.KEYRING_COLAB_SERVICE, cb.KEYRING_COLAB_USER): "tok-acc-a",
+        (cb.KEYRING_POOL_SERVICE, cb.KEYRING_ACTIVE_USER): "acc_a",
+        (cb.KEYRING_POOL_SERVICE, "acc_a"): "tok-acc-a",
+    }
+
+    def fake_get(svc, usr):
+        return store.get((svc, usr))
+
+    def fake_set(svc, usr, val, label=""):
+        store[(svc, usr)] = val
+        return True
+
+    def fake_del(svc, usr):
+        store.pop((svc, usr), None)
+
+    acc_b = ColabAccount(name="acc_b", session_config="/tmp/b.json", keyring_account="acc_b")
+    with (
+        patch.object(cb, "keyring_get", side_effect=fake_get),
+        patch.object(cb, "keyring_set", side_effect=fake_set),
+        patch.object(cb, "keyring_delete", side_effect=fake_del),
+    ):
+        # 1. Switching to unauthenticated acc_b must clear active token & NOT leak tok-acc-a into acc_b
+        with cb._colab_account_slot(acc_b):
+            assert fake_get(cb.KEYRING_COLAB_SERVICE, cb.KEYRING_COLAB_USER) is None
+        assert (cb.KEYRING_POOL_SERVICE, "acc_b") not in store
+        assert store[(cb.KEYRING_COLAB_SERVICE, cb.KEYRING_COLAB_USER)] == "tok-acc-a"
+        assert store[(cb.KEYRING_POOL_SERVICE, cb.KEYRING_ACTIVE_USER)] == "acc_a"
+
+        # 2. Failed new login must restore acc_a
+        try:
+            with cb._colab_account_slot(acc_b, is_new_login=True):
+                assert fake_get(cb.KEYRING_COLAB_SERVICE, cb.KEYRING_COLAB_USER) is None
+                raise RuntimeError("login aborted")
+        except RuntimeError:
+            pass
+        assert store[(cb.KEYRING_COLAB_SERVICE, cb.KEYRING_COLAB_USER)] == "tok-acc-a"
+        assert store[(cb.KEYRING_POOL_SERVICE, cb.KEYRING_ACTIVE_USER)] == "acc_a"
+
+        # 3. Quota check (restore_previous=True) on authenticated acc_b restores acc_a after exit
+        store[(cb.KEYRING_POOL_SERVICE, "acc_b")] = "tok-acc-b"
+        with cb._colab_account_slot(acc_b, restore_previous=True):
+            assert store[(cb.KEYRING_COLAB_SERVICE, cb.KEYRING_COLAB_USER)] == "tok-acc-b"
+        assert store[(cb.KEYRING_COLAB_SERVICE, cb.KEYRING_COLAB_USER)] == "tok-acc-a"
+        assert store[(cb.KEYRING_POOL_SERVICE, cb.KEYRING_ACTIVE_USER)] == "acc_a"
+    print("PASS: Colab keyring slot isolation, restore on error & restore_previous")
+
+
+def test_config_lock_and_validation() -> None:
+    from gpu_router.config import CONFIG_PATH, _atomic_write_json, config_lock, update_config, validate_account_name
+
+    assert validate_account_name("work-2_acc") == "work-2_acc"
+    for bad in ("../etc", "a/b", "my acc", "", "-bad"):
+        try:
+            validate_account_name(bad)
+            raise AssertionError(f"Expected ValueError for {bad!r}")
+        except ValueError:
+            pass
+
+    orig_cfg = load_config()
+    base_val = orig_cfg.idle_minutes
+
+    def worker() -> None:
+        for _ in range(10):
+            update_config(lambda c: setattr(c, "idle_minutes", c.idle_minutes + 1))
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert load_config().idle_minutes == base_val + 40
+    with config_lock():
+        _atomic_write_json(CONFIG_PATH, orig_cfg.model_dump())
+    print("PASS: config_lock concurrent updates (40/40 preserved) + account name validation")
+
+
+def test_kaggle_quota_json_and_arg_filter() -> None:
+    import importlib.util
+    from gpu_router.backends.kaggle_backend import parse_kaggle_quota_output, stage_kernel_dir
+
+    sample_json = json.dumps([
+        {"resource": "GPU", "used": "0.46h", "remaining": "29.54h", "total": "30.00h", "refreshAt": "2026-12-26T00:00:00+00:00"},
+        {"resource": "TPU", "used": "0.00h", "remaining": "20.00h", "total": "20.00h", "refreshAt": "2026-12-26T00:00:00+00:00"},
+    ])
+    q = parse_kaggle_quota_output(sample_json, "default", username="u1")
+    assert q.ok and q.remaining_hours == 29.54 and q.total_hours == 30.0 and q.used_hours == 0.46
+
+    sample_tbl = "GPU  1.50h  28.50h  30.00h  2026-12-26T00:00:00Z\n"
+    q2 = parse_kaggle_quota_output(sample_tbl, "default", username="u1")
+    assert q2.ok and q2.remaining_hours == 28.5
+
+    with tempfile.TemporaryDirectory() as td:
+        stage_kernel_dir(Path(td), "u", "s", "a", get_model("qwen3-coder-30b"), 32768, 20, 11.5)
+        spec = importlib.util.spec_from_file_location("ks_filter", str(Path(td) / "server.py"))
+        ks = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ks)
+        assert ks.filter_supported_args(["-ot", "x=CPU"], "some --other shot option") == []
+        assert ks.filter_supported_args(["-ot", "x=CPU"], "  -ot, --override-tensor STR") == ["-ot", "x=CPU"]
+    print("PASS: Kaggle quota JSON/table parser + token-boundary llama flag filter")
+
+
 if __name__ == "__main__":
     test_flock_concurrent_updates()
     test_kaggle_and_colab_account_pools()
@@ -316,4 +489,9 @@ if __name__ == "__main__":
     test_dataset_cache_account_scoping()
     test_rotation_cancellation()
     test_persistent_stream_pid_cleanup()
-    print("\nALL 9 TESTS PASSED!")
+    test_openrouter_url_and_unicode_rewrite()
+    test_jsonc_and_opencode_key_resolution()
+    test_colab_keyring_slot_isolation()
+    test_config_lock_and_validation()
+    test_kaggle_quota_json_and_arg_filter()
+    print("\nALL 14 TESTS PASSED!")

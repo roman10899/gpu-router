@@ -14,8 +14,12 @@ def build_openrouter_upstream(cfg: RouterConfig) -> ActiveUpstream | None:
     if not key:
         return None
     base = cfg.openrouter_base_url.rstrip("/")
-    if base.endswith("/v1"):
+    if base.endswith("/api/v1"):
+        base = base[:-7]
+    elif base.endswith("/v1"):
         base = base[:-3]
+    elif base.endswith("/api"):
+        base = base[:-4]
     return ActiveUpstream(
         provider="openrouter",
         account_name="default",

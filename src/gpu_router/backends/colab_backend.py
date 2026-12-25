@@ -13,8 +13,10 @@ from __future__ import annotations
 import secrets
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -31,6 +33,7 @@ from gpu_router.config import (
     ActiveUpstream,
     ColabAccount,
     RouterConfig,
+    validate_account_name,
 )
 from gpu_router.platform_utils import (
     file_lock,
@@ -39,6 +42,7 @@ from gpu_router.platform_utils import (
     keyring_delete,
     keyring_get,
     keyring_set,
+    safe_chmod,
     spawn_detached_kwargs,
     terminate_pid,
 )
@@ -65,29 +69,74 @@ def colab_available() -> bool:
     return shutil.which(cb) is not None or Path(cb).exists()
 
 
+def _build_proxy_cmd(cfg_path: str, session: str, key_path: str, force: bool = False) -> str:
+    args = [_colab_bin(), "--config", cfg_path, "ssh", "--proxy-mode", "-s", session, "-i", key_path]
+    if force:
+        args.append("--force")
+    if sys.platform == "win32":
+        return subprocess.list2cmdline(args)
+    return " ".join(shlex.quote(a) for a in args)
+
+
 @contextmanager
-def _colab_account_slot(account: ColabAccount, is_new_login: bool = False) -> Iterator[None]:
-    """Swap OS-keyring OAuth token into google-colab-cli's active slot under lock."""
+def _colab_account_slot(
+    account: ColabAccount,
+    is_new_login: bool = False,
+    restore_previous: bool = False,
+) -> Iterator[None]:
+    """Swap OS-keyring OAuth token into google-colab-cli's active slot safely under lock.
+
+    Guarantees:
+    - Never leaks account A's token into an unauthenticated account B slot.
+    - Restores previous active token on failed login or when `restore_previous=True`
+      (e.g., quota polling while another Colab session's SSH tunnel is active).
+    """
     with file_lock(COLAB_LOCK_PATH):
         active_slot = keyring_get(KEYRING_POOL_SERVICE, KEYRING_ACTIVE_USER)
         cur_tok = keyring_get(KEYRING_COLAB_SERVICE, KEYRING_COLAB_USER)
-        if cur_tok and active_slot:
-            keyring_set(KEYRING_POOL_SERVICE, active_slot, cur_tok, f"gpu-router colab ({active_slot})")
-        elif cur_tok and not active_slot:
-            keyring_set(KEYRING_POOL_SERVICE, "default", cur_tok, "gpu-router colab (default)")
+        prev_slot = active_slot
+        prev_tok = cur_tok
+        if cur_tok:
+            save_slot = active_slot or "default"
+            keyring_set(KEYRING_POOL_SERVICE, save_slot, cur_tok, f"gpu-router colab ({save_slot})")
+            if not active_slot:
+                keyring_set(KEYRING_POOL_SERVICE, KEYRING_ACTIVE_USER, "default")
+                prev_slot = "default"
 
+        had_target = False
         if is_new_login:
             keyring_delete(KEYRING_COLAB_SERVICE, KEYRING_COLAB_USER)
         else:
             target_tok = keyring_get(KEYRING_POOL_SERVICE, account.keyring_account)
             if target_tok:
+                had_target = True
                 keyring_set(KEYRING_COLAB_SERVICE, KEYRING_COLAB_USER, target_tok, "google-colab-cli")
                 keyring_set(KEYRING_POOL_SERVICE, KEYRING_ACTIVE_USER, account.keyring_account)
-        yield
-        updated_tok = keyring_get(KEYRING_COLAB_SERVICE, KEYRING_COLAB_USER)
-        if updated_tok:
-            keyring_set(KEYRING_POOL_SERVICE, account.keyring_account, updated_tok, f"gpu-router colab ({account.name})")
-            keyring_set(KEYRING_POOL_SERVICE, KEYRING_ACTIVE_USER, account.keyring_account)
+            else:
+                # Explicitly clear active slot so we NEVER accidentally use another account's token
+                keyring_delete(KEYRING_COLAB_SERVICE, KEYRING_COLAB_USER)
+
+        succeeded = False
+        try:
+            yield
+            succeeded = True
+        finally:
+            updated_tok = keyring_get(KEYRING_COLAB_SERVICE, KEYRING_COLAB_USER)
+            if updated_tok and (had_target or (is_new_login and succeeded)):
+                keyring_set(
+                    KEYRING_POOL_SERVICE,
+                    account.keyring_account,
+                    updated_tok,
+                    f"gpu-router colab ({account.name})",
+                )
+                if not restore_previous:
+                    keyring_set(KEYRING_POOL_SERVICE, KEYRING_ACTIVE_USER, account.keyring_account)
+
+            should_restore = (restore_previous or (is_new_login and not succeeded) or (not had_target and not is_new_login))
+            if should_restore and prev_tok:
+                keyring_set(KEYRING_COLAB_SERVICE, KEYRING_COLAB_USER, prev_tok, "google-colab-cli")
+                if prev_slot:
+                    keyring_set(KEYRING_POOL_SERVICE, KEYRING_ACTIVE_USER, prev_slot)
 
 
 def _colab_cmd(account: ColabAccount, *args: str) -> list[str]:
@@ -104,46 +153,66 @@ def _ensure_ssh_key() -> Path:
             [ssh_keygen, "-t", "ed25519", "-N", "", "-C", "gpu-router-colab", "-f", str(COLAB_SSH_KEY)],
             check=True,
             capture_output=True,
+            timeout=30,
         )
+        safe_chmod(COLAB_SSH_KEY, 0o600)
     return COLAB_SSH_KEY
 
 
 def _stop_tunnel_process() -> None:
     if COLAB_TUNNEL_PID_PATH.exists():
         try:
-            terminate_pid(int(COLAB_TUNNEL_PID_PATH.read_text().strip()))
+            terminate_pid(int(COLAB_TUNNEL_PID_PATH.read_text(encoding="utf-8").strip()))
         except Exception:
             pass
         COLAB_TUNNEL_PID_PATH.unlink(missing_ok=True)
 
 
 def run_colab_tunnel_loop(cfg_path: str, session: str, key_path: str) -> None:
-    """Cross-platform auto-reconnecting SSH port-forward daemon."""
+    """Cross-platform auto-reconnecting SSH port-forward daemon with clean child cleanup."""
     ssh_bin = find_cli("ssh")
-    proxy_cmd = f"{_colab_bin()} --config {cfg_path} ssh --proxy-mode -s {session} -i {key_path}"
-    if sys.platform != "win32":
-        proxy_cmd = (
-            f"{shlex.quote(_colab_bin())} --config {shlex.quote(cfg_path)} "
-            f"ssh --proxy-mode -s {shlex.quote(session)} -i {shlex.quote(key_path)}"
-        )
-    cmd = [
-        ssh_bin, "-N",
-        "-L", f"127.0.0.1:{COLAB_LOCAL_PORT}:127.0.0.1:{COLAB_REMOTE_PORT}",
-        "-i", key_path,
-        "-o", f"ProxyCommand={proxy_cmd}",
-        "-o", "StrictHostKeyChecking=no",
-        "-o", "UserKnownHostsFile=/dev/null",
-        "-o", "ExitOnForwardFailure=yes",
-        "-o", "ServerAliveInterval=20",
-        "-o", "ServerAliveCountMax=3",
-        "root@colab",
-    ]
-    while True:
+    stop_evt = threading.Event()
+    current_proc: dict[str, subprocess.Popen | None] = {"proc": None}
+
+    def _on_term(*_args) -> None:
+        stop_evt.set()
+        proc = current_proc["proc"]
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
+
+    attempt = 0
+    while not stop_evt.is_set():
+        # Pass --force on reconnects to clear dead SSH sessions causing HTTP 429
+        proxy_cmd = _build_proxy_cmd(cfg_path, session, key_path, force=(attempt > 0))
+        cmd = [
+            ssh_bin, "-N",
+            "-L", f"127.0.0.1:{COLAB_LOCAL_PORT}:127.0.0.1:{COLAB_REMOTE_PORT}",
+            "-i", key_path,
+            "-o", f"ProxyCommand={proxy_cmd}",
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=20",
+            "-o", "ServerAliveCountMax=3",
+            "root@colab",
+        ]
         try:
-            subprocess.run(cmd, stdin=subprocess.DEVNULL)
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
+            current_proc["proc"] = proc
+            proc.wait()
         except Exception:
             pass
-        time.sleep(3)
+        finally:
+            current_proc["proc"] = None
+        attempt += 1
+        if stop_evt.wait(3):
+            break
 
 
 def fetch_colab_account_quota(account: ColabAccount, interactive: bool = False) -> QuotaInfo:
@@ -157,7 +226,7 @@ def fetch_colab_account_quota(account: ColabAccount, interactive: bool = False) 
         if not has_slot:
             return QuotaInfo(provider="colab", account=account.name, ok=False, error="auth needed")
     try:
-        with _colab_account_slot(account):
+        with _colab_account_slot(account, restore_previous=not interactive):
             res = subprocess.run(
                 _colab_cmd(account, "usage"),
                 capture_output=True,
@@ -193,18 +262,19 @@ def fetch_all_colab_quotas(cfg: RouterConfig) -> list[QuotaInfo]:
 
 def login_colab_account(name: str, priority: int = 100) -> tuple[ColabAccount, QuotaInfo]:
     """Run interactive OAuth login for a new/existing Colab account, stored in OS keyring."""
-    cdir = COLAB_ACCOUNTS_DIR / name
+    clean_name = validate_account_name(name)
+    cdir = COLAB_ACCOUNTS_DIR / clean_name
     cdir.mkdir(parents=True, exist_ok=True)
     acc = ColabAccount(
-        name=name,
+        name=clean_name,
         session_config=str(cdir / "sessions.json"),
-        keyring_account=name,
+        keyring_account=clean_name,
         priority=priority,
     )
     with _colab_account_slot(acc, is_new_login=True):
         res = subprocess.run(_colab_cmd(acc, "usage"))
-    if res.returncode != 0:
-        raise RuntimeError("Colab authorization aborted")
+        if res.returncode != 0:
+            raise RuntimeError("Colab authorization aborted")
     q = fetch_colab_account_quota(acc, interactive=False)
     return acc, q
 
@@ -272,12 +342,7 @@ def start_colab(
                 shlex.quote(str(cfg.idle_minutes)),
             ]
         )
-        proxy_cmd = f"{_colab_bin()} --config {cfg_path} ssh --proxy-mode -s {session} -i {key}"
-        if sys.platform != "win32":
-            proxy_cmd = (
-                f"{shlex.quote(_colab_bin())} --config {shlex.quote(cfg_path)} "
-                f"ssh --proxy-mode -s {shlex.quote(session)} -i {shlex.quote(str(key))}"
-            )
+        proxy_cmd = _build_proxy_cmd(cfg_path, session, str(key), force=False)
         ssh_base = [
             ssh_bin, "-i", str(key),
             "-o", f"ProxyCommand={proxy_cmd}",
@@ -298,15 +363,17 @@ def start_colab(
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     tunnel_log = LOGS_DIR / f"colab-tunnel-{session}.log"
     log_fh = open(tunnel_log, "w", encoding="utf-8")
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "gpu_router", "colab-tunnel-serve", cfg_path, session, str(key)],
-        stdout=log_fh,
-        stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL,
-        **spawn_detached_kwargs(),
-    )
-    log_fh.close()
-    COLAB_TUNNEL_PID_PATH.write_text(str(proc.pid))
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "gpu_router", "colab-tunnel-serve", cfg_path, session, str(key)],
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            **spawn_detached_kwargs(),
+        )
+    finally:
+        log_fh.close()
+    COLAB_TUNNEL_PID_PATH.write_text(str(proc.pid), encoding="utf-8")
 
     local_url = f"http://127.0.0.1:{COLAB_LOCAL_PORT}"
     for _ in range(30):
