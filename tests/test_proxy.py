@@ -295,3 +295,52 @@ def test_dead_colab_session_detection() -> None:
     finally:
         save_state(orig_state)
         update_config(lambda c: setattr(c, "colab_accounts", orig_cfg.colab_accounts))
+
+
+def test_stop_colab_clears_active_before_tunnel_kill_and_prevents_respawn() -> None:
+    from contextlib import nullcontext
+
+    from gpubindr.backends.colab_backend import ensure_colab_tunnel_running, stop_colab
+
+    orig_state = load_state()
+    acc = ColabAccount(name="gstop", session_config="/tmp/gstop.json", keyring_account="gstop")
+    active = ActiveUpstream(
+        provider="colab",
+        account_name="gstop",
+        model_key="deepseek-9b",
+        model_alias="deepseek-v4-pro-qwen3.5-9b-heretic",
+        url="http://127.0.0.1:18190",
+        api_key="k",
+        ctx=32768,
+        started_at=time.time(),
+    )
+    events: list[str] = []
+    update_state(lambda s: setattr(s, "active", active))
+    try:
+        cfg = load_config()
+
+        def _fake_stop_tunnel() -> None:
+            events.append("stop_tunnel_active_none" if load_state().active is None else "stop_tunnel_active_set")
+
+        def _fake_run(*_a, **_kw):
+            events.append("colab_stop")
+            return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        with (
+            patch("gpubindr.backends.colab_backend.httpx.post"),
+            patch("gpubindr.backends.colab_backend._stop_tunnel_process", side_effect=_fake_stop_tunnel),
+            patch("gpubindr.backends.colab_backend.colab_available", return_value=True),
+            patch("gpubindr.backends.colab_backend._colab_account_slot", return_value=nullcontext()),
+            patch("gpubindr.backends.colab_backend._colab_cmd", return_value=["colab", "stop"]),
+            patch("gpubindr.backends.colab_backend.subprocess.run", side_effect=_fake_run),
+        ):
+            assert stop_colab(cfg, account=acc, active=active) is True
+
+        assert events == ["stop_tunnel_active_none", "colab_stop", "stop_tunnel_active_none"]
+        assert load_state().active is None
+
+        with patch("gpubindr.backends.colab_backend.popen_detached") as m_spawn:
+            assert ensure_colab_tunnel_running(cfg, active) is False
+            m_spawn.assert_not_called()
+    finally:
+        save_state(orig_state)

@@ -34,6 +34,7 @@ from gpubindr.config import (
     ColabAccount,
     PendingStart,
     RouterConfig,
+    load_state,
     update_state,
     validate_account_name,
 )
@@ -334,6 +335,14 @@ def ensure_colab_tunnel_running(cfg: RouterConfig, active: ActiveUpstream) -> bo
     """Ensure the detached Colab SSH port-forward daemon is running for the active session."""
     if active.provider != "colab" or not active.account_name:
         return False
+    cur = load_state().active
+    if (
+        cur is None
+        or cur.provider != "colab"
+        or cur.account_name != active.account_name
+        or cur.started_at != active.started_at
+    ):
+        return False
     if COLAB_TUNNEL_PID_PATH.exists():
         try:
             pid = int(COLAB_TUNNEL_PID_PATH.read_text(encoding="utf-8").strip())
@@ -629,6 +638,19 @@ def stop_colab(cfg: RouterConfig, account: ColabAccount | None = None, active: A
             )
         except httpx.HTTPError as exc:
             log.debug("Colab remote shutdown POST failed (continuing with CLI stop): %s", exc)
+    # Clear active state BEFORE killing the tunnel so the proxy health watcher cannot
+    # respawn `colab ssh --proxy-mode` during `colab stop` (which would auto-create a CPU runtime).
+    if active is not None:
+        def _clear_active(st) -> None:
+            if (
+                st.active is not None
+                and st.active.provider == "colab"
+                and st.active.account_name == active.account_name
+                and st.active.started_at == active.started_at
+            ):
+                st.active = None
+
+        update_state(_clear_active)
     _stop_tunnel_process()
     if not colab_available():
         return False
@@ -640,14 +662,17 @@ def stop_colab(cfg: RouterConfig, account: ColabAccount | None = None, active: A
     if acc is None:
         return False
     session = f"{cfg.colab_session_name}-{acc.name}"
-    with _colab_account_slot(acc):
-        res = subprocess.run(
-            _colab_cmd(acc, "stop", "-s", session),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=60,
-            **no_window_kwargs(),
-        )
-    return res.returncode == 0
+    try:
+        with _colab_account_slot(acc):
+            res = subprocess.run(
+                _colab_cmd(acc, "stop", "-s", session),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                **no_window_kwargs(),
+            )
+        return res.returncode == 0
+    finally:
+        _stop_tunnel_process()
