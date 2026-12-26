@@ -512,6 +512,112 @@ def test_doh_rewrite_and_key_redaction() -> None:
     print("PASS: trycloudflare DoH URL rewrite (SNI+Host) + --api-key log redaction")
 
 
+def test_queue_timeout_and_cache_verifying_state() -> None:
+    import subprocess
+    from gpu_router.backends import kaggle_backend as kb
+    from gpu_router.config import CONFIG_PATH, _atomic_write_json, config_lock
+
+    orig_cfg = load_config()
+    orig_jobs = kb.CACHE_JOBS_PATH.read_text(encoding="utf-8") if kb.CACHE_JOBS_PATH.exists() else None
+    orig_log = (kb.LOGS_DIR / "kaggle-qtest.log").read_text(encoding="utf-8") if (kb.LOGS_DIR / "kaggle-qtest.log").exists() else None
+    acc = KaggleAccount(name="qtest", username="u1", config_dir="/tmp/qtest")
+    cfg = RouterConfig(kaggle_accounts=[acc])
+
+    # 1. QUEUED for longer than eff_timeout (1s) must NOT trip RUNNING timeout, then transition cleanly to RUNNING -> READY
+    seq_now = [0.0]
+
+    def fake_time() -> float:
+        return seq_now[0]
+
+    calls = {"n": 0}
+    log_path = kb.LOGS_DIR / "kaggle-qtest.log"
+
+    def fake_run(cmd, **_kw):
+        calls["n"] += 1
+        if "push" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "pushed", "")
+        if calls["n"] <= 3:
+            # Advance clock well beyond eff_timeout=5 while still QUEUED
+            seq_now[0] += 30.0
+            return subprocess.CompletedProcess(cmd, 0, 'u1/gpu-router-2t4 has status "KernelWorkerStatus.QUEUED"', "")
+        return subprocess.CompletedProcess(cmd, 0, 'u1/gpu-router-2t4 has status "KernelWorkerStatus.RUNNING"', "")
+
+    def fake_stream(_acc, _kid):
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(
+            '=== GPU_ROUTER_READY ===\n'
+            '{"model_key":"qwen4-35b","model":"qwen4-target","ctx":65536,"url":"https://ok.trycloudflare.com","api_key":"kk"}\n'
+            '=== END_GPU_ROUTER_READY ===\n',
+            encoding="utf-8",
+        )
+        return log_path
+
+    try:
+        with (
+            patch.object(kb, "ensure_fresh_kaggle_token"),
+            patch.object(kb, "get_account_username", return_value="u1"),
+            patch.object(kb, "stop_kaggle_log_stream"),
+            patch.object(kb, "ensure_kaggle_log_stream", side_effect=fake_stream),
+            patch.object(kb.subprocess, "run", side_effect=fake_run),
+            patch.object(kb.time, "time", side_effect=fake_time),
+            patch.object(kb.time, "sleep"),
+        ):
+            up = kb.start_kaggle(cfg, acc, get_model("qwen4-35b"), timeout_s=5)
+            assert up.url == "https://ok.trycloudflare.com" and up.ctx == 65536
+
+        # 2. process_pending_cache_jobs enters "verifying" and links only after status == "ready"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(
+            '=== GPU_ROUTER_CACHE_UPLOADED ===\n'
+            '{"file":"shard1.gguf","ok":true}\n'
+            '=== END_GPU_ROUTER_CACHE_UPLOADED ===\n',
+            encoding="utf-8",
+        )
+        kb.CACHE_JOBS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        kb.CACHE_JOBS_PATH.write_text(
+            json.dumps([{
+                "account_name": "qtest",
+                "model_key": "qwen4-35b",
+                "username": "u1",
+                "slug": "gguf-qwen4-35b",
+                "title": "gguf-qwen4-35b",
+                "state": "uploading",
+                "created_at": time.time(),
+                "files": {"shard1.gguf": {"token": "tok1", "uploaded": False}},
+            }]),
+            encoding="utf-8",
+        )
+        with (
+            patch.object(kb, "ensure_fresh_kaggle_token"),
+            patch.object(kb, "finalize_dataset_upload", return_value="u1/gguf-qwen4-35b"),
+            patch.object(kb, "_check_dataset_ready", return_value="pending"),
+        ):
+            assert kb.process_pending_cache_jobs(cfg) == []
+            jobs_after = json.loads(kb.CACHE_JOBS_PATH.read_text(encoding="utf-8"))
+            assert len(jobs_after) == 1 and jobs_after[0]["state"] == "verifying"
+            assert cache_key_for("qtest", "qwen4-35b") not in load_config().kaggle_dataset_cache
+
+        with (
+            patch.object(kb, "ensure_fresh_kaggle_token"),
+            patch.object(kb, "_check_dataset_ready", return_value="ready"),
+        ):
+            done = kb.process_pending_cache_jobs(cfg)
+            assert done == ["u1/gguf-qwen4-35b"]
+            assert load_config().kaggle_dataset_cache.get(cache_key_for("qtest", "qwen4-35b")) == "u1/gguf-qwen4-35b"
+    finally:
+        if orig_jobs is None:
+            kb.CACHE_JOBS_PATH.unlink(missing_ok=True)
+        else:
+            kb.CACHE_JOBS_PATH.write_text(orig_jobs, encoding="utf-8")
+        if orig_log is None:
+            log_path.unlink(missing_ok=True)
+        else:
+            log_path.write_text(orig_log, encoding="utf-8")
+        with config_lock():
+            _atomic_write_json(CONFIG_PATH, orig_cfg.model_dump())
+    print("PASS: QUEUED timer separation + cache verifying->ready linking guard")
+
+
 if __name__ == "__main__":
     test_flock_concurrent_updates()
     test_kaggle_and_colab_account_pools()
@@ -528,4 +634,5 @@ if __name__ == "__main__":
     test_config_lock_and_validation()
     test_kaggle_quota_json_and_arg_filter()
     test_doh_rewrite_and_key_redaction()
-    print("\nALL 15 TESTS PASSED!")
+    test_queue_timeout_and_cache_verifying_state()
+    print("\nALL 16 TESTS PASSED!")
