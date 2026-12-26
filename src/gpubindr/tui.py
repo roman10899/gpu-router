@@ -19,20 +19,20 @@ from textual.containers import Center, Middle, Vertical
 from textual.widgets import OptionList, Static
 from textual.widgets.option_list import Option
 
-from gpu_router.backends.colab_backend import get_colab_remote_status, stop_colab
-from gpu_router.backends.kaggle_backend import (
+from gpubindr.backends.colab_backend import get_colab_remote_status, stop_colab
+from gpubindr.backends.kaggle_backend import (
     fetch_all_quotas,
     get_kaggle_remote_status,
     stop_kaggle_remote,
 )
-from gpu_router.config import load_config, load_state, update_state
-from gpu_router.opencode import (
+from gpubindr.config import load_config, load_state, update_state
+from gpubindr.opencode import (
     get_opencode_status,
     register_opencode_provider,
     unset_opencode_default,
 )
-from gpu_router.platform_utils import cli_available
-from gpu_router.proxy_client import (
+from gpubindr.platform_utils import cli_available
+from gpubindr.proxy_client import (
     cancel_proxy_start_with_message,
     cancel_rotation,
     ensure_proxy_running,
@@ -40,7 +40,7 @@ from gpu_router.proxy_client import (
     is_proxy_running,
     request_proxy_start,
 )
-from gpu_router.tui_screens import (  # noqa: F401
+from gpubindr.tui_screens import (  # noqa: F401
     AccountsScreen,
     HelpScreen,
     InstallScreen,
@@ -170,7 +170,7 @@ class GpuRouterApp(App):
         with Middle():
             with Center():
                 with Vertical(classes="box"):
-                    yield Static("gpu-router", classes="brand")
+                    yield Static("gpubindr", classes="brand")
                     yield Static("kaggle 2×t4 · colab t4 · openrouter", classes="sub")
                     yield Static("", id="status-line")
                     yield Static("", id="toast")

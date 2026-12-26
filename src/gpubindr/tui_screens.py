@@ -17,15 +17,15 @@ from textual.screen import Screen
 from textual.widgets import Log, OptionList, Static
 from textual.widgets.option_list import Option
 
-from gpu_router.backends.colab_backend import fetch_all_colab_quotas, login_colab_account
-from gpu_router.backends.kaggle_backend import (
+from gpubindr.backends.colab_backend import fetch_all_colab_quotas, login_colab_account
+from gpubindr.backends.kaggle_backend import (
     fetch_account_quota,
     fetch_all_quotas,
     get_account_username,
     read_log_tail,
 )
-from gpu_router.catalog import MODELS, get_model
-from gpu_router.config import (
+from gpubindr.catalog import MODELS, get_model
+from gpubindr.config import (
     KAGGLE_ACCOUNTS_DIR,
     LOGS_DIR,
     KaggleAccount,
@@ -38,15 +38,15 @@ from gpu_router.config import (
     update_config,
     validate_account_name,
 )
-from gpu_router.opencode import sync_opencode_context_if_registered
-from gpu_router.platform_utils import (
+from gpubindr.opencode import sync_opencode_context_if_registered
+from gpubindr.platform_utils import (
     PROVIDER_PACKAGES,
     cli_available,
     install_provider_cli,
     provider_install_hint,
     safe_chmod,
 )
-from gpu_router.proxy_client import PROXY_LOG, reload_proxy_config
+from gpubindr.proxy_client import PROXY_LOG, reload_proxy_config
 
 IDLE_PRESETS = [15, 30, 60, 120, 240, 0]
 
@@ -621,18 +621,18 @@ class HelpScreen(Screen):
         body.append("  Idle auto-stop default: 2h (configurable in Settings).\n\n", style="#737373")
 
         body.append("Key CLI Commands\n", style="bold #fab283")
-        body.append("  gpu-router up [model]          start GPU\n", style="#d4d4d4")
-        body.append("  gpu-router down                stop immediately\n", style="#d4d4d4")
-        body.append("  gpu-router quota               all account quotas\n", style="#d4d4d4")
-        body.append("  gpu-router account add kaggle <name>\n", style="#d4d4d4")
-        body.append("  gpu-router account add colab  <name>\n", style="#d4d4d4")
-        body.append("  gpu-router cache link <model> <user/ds> [-a <acct>]\n", style="#d4d4d4")
-        body.append("  gpu-router help                full CLI help\n", style="#d4d4d4")
+        body.append("  gpubindr up [model]          start GPU\n", style="#d4d4d4")
+        body.append("  gpubindr down                stop immediately\n", style="#d4d4d4")
+        body.append("  gpubindr quota               all account quotas\n", style="#d4d4d4")
+        body.append("  gpubindr account add kaggle <name>\n", style="#d4d4d4")
+        body.append("  gpubindr account add colab  <name>\n", style="#d4d4d4")
+        body.append("  gpubindr cache link <model> <user/ds> [-a <acct>]\n", style="#d4d4d4")
+        body.append("  gpubindr help                full CLI help\n", style="#d4d4d4")
 
         with Middle():
             with Center():
                 with Vertical(classes="box wide"):
-                    yield Static("Help · gpu-router", classes="heading")
+                    yield Static("Help · gpubindr", classes="heading")
                     yield Static("", classes="sub")
                     yield Static(body)
                     yield Static("esc back", classes="hints")

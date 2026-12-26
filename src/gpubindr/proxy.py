@@ -23,8 +23,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from gpu_router.backends.colab_backend import ensure_colab_tunnel_running, select_best_colab_account, start_colab
-from gpu_router.backends.kaggle_backend import (
+from gpubindr.backends.colab_backend import ensure_colab_tunnel_running, select_best_colab_account, start_colab
+from gpubindr.backends.kaggle_backend import (
     StartCancelled,
     cancel_kaggle_pending_kernel,
     ensure_kaggle_log_stream,
@@ -36,9 +36,9 @@ from gpu_router.backends.kaggle_backend import (
     sync_active_kaggle_url,
     wait_for_kaggle_ready,
 )
-from gpu_router.backends.openrouter_backend import build_openrouter_upstream
-from gpu_router.catalog import get_model
-from gpu_router.config import (
+from gpubindr.backends.openrouter_backend import build_openrouter_upstream
+from gpubindr.catalog import get_model
+from gpubindr.config import (
     STATE_PATH,
     ActiveUpstream,
     PendingStart,
@@ -51,10 +51,10 @@ from gpu_router.config import (
     update_config,
     update_state,
 )
-from gpu_router.logging_utils import get_logger
-from gpu_router.opencode import sync_opencode_context_if_registered
-from gpu_router.platform_utils import rewrite_url_with_doh
-from gpu_router.proxy_client import (  # noqa: F401
+from gpubindr.logging_utils import get_logger
+from gpubindr.opencode import sync_opencode_context_if_registered
+from gpubindr.platform_utils import rewrite_url_with_doh
+from gpubindr.proxy_client import (  # noqa: F401
     PROXY_LOG,
     _control_auth_headers,
     cancel_proxy_start,
@@ -69,7 +69,7 @@ from gpu_router.proxy_client import (  # noqa: F401
     stop_proxy,
 )
 
-log = get_logger("gpu_router.proxy")
+log = get_logger("gpubindr.proxy")
 COLAB_MAX_HEALTH_FAILS = 6
 _METRICS_LOCK = threading.Lock()
 _ROTATE_LOCK = threading.Lock()
@@ -821,8 +821,8 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
             return {
                 "Authorization": f"Bearer {fb.api_key}",
                 "Content-Type": self.headers.get("Content-Type", "application/json"),
-                "HTTP-Referer": "https://github.com/roman10899/gpu-router",
-                "X-Title": "gpu-router",
+                "HTTP-Referer": "https://github.com/roman10899/gpubindr",
+                "X-Title": "gpubindr",
             }
 
         def _proxy_request(self) -> None:
@@ -841,7 +841,7 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
                     503,
                     {
                         "error": {
-                            "message": "No active GPU backend. Run: gpu-router",
+                            "message": "No active GPU backend. Run: gpubindr",
                             "type": "router_offline",
                         }
                     },

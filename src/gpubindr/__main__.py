@@ -1,4 +1,4 @@
-from gpu_router.cli import app
+from gpubindr.cli import app
 
 if __name__ == "__main__":
     app()

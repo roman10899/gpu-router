@@ -11,10 +11,10 @@ from unittest.mock import patch
 
 import httpx
 
-from gpu_router.backends import QuotaInfo
-from gpu_router.backends.kaggle_backend import StartCancelled
-from gpu_router.backends.openrouter_backend import build_openrouter_upstream
-from gpu_router.config import (
+from gpubindr.backends import QuotaInfo
+from gpubindr.backends.kaggle_backend import StartCancelled
+from gpubindr.backends.openrouter_backend import build_openrouter_upstream
+from gpubindr.config import (
     ActiveUpstream,
     ColabAccount,
     KaggleAccount,
@@ -26,7 +26,7 @@ from gpu_router.config import (
     update_config,
     update_state,
 )
-from gpu_router.proxy import (
+from gpubindr.proxy import (
     _check_colab_health_tick,
     _make_handler,
     _make_shared_client,
@@ -119,7 +119,7 @@ def test_proxy_auth_keepalive_and_hardening() -> None:
 
 def test_openrouter_url_and_unicode_rewrite() -> None:
     cfg = RouterConfig(openrouter_base_url="https://openrouter.ai/api/v1")
-    with patch("gpu_router.backends.openrouter_backend.resolve_openrouter_api_key", return_value="sk-or-test"):
+    with patch("gpubindr.backends.openrouter_backend.resolve_openrouter_api_key", return_value="sk-or-test"):
         up = build_openrouter_upstream(cfg)
     assert up is not None and up.url == "https://openrouter.ai"
     client = _make_shared_client()
@@ -160,8 +160,8 @@ def test_rotation_cancellation() -> None:
 
     cancel_evt.set()
     with (
-        patch("gpu_router.proxy.stop_kaggle_remote") as m_stop,
-        patch("gpu_router.proxy.start_kaggle") as m_start,
+        patch("gpubindr.proxy.stop_kaggle_remote") as m_stop,
+        patch("gpubindr.proxy.start_kaggle") as m_start,
     ):
         assert _rotate_kaggle_if_low(cfg, active, cancel_evt=cancel_evt, rotating_evt=rotating_evt) is False
         m_stop.assert_not_called()
@@ -174,11 +174,11 @@ def test_rotation_cancellation() -> None:
         low_q = QuotaInfo("kaggle", "a1", "u1", 29.9, 0.1, 30.0, "2026-12-26T00:00:00Z", ok=True)
         high_q = QuotaInfo("kaggle", "a2", "u2", 2.0, 28.0, 30.0, "2026-12-30T00:00:00Z", ok=True)
         with (
-            patch("gpu_router.proxy.fetch_account_quota", return_value=low_q),
-            patch("gpu_router.proxy.select_best_account", return_value=(cfg.kaggle_accounts[1], high_q)),
-            patch("gpu_router.proxy.update_config"),
-            patch("gpu_router.proxy.stop_kaggle_remote") as m_stop,
-            patch("gpu_router.proxy.start_kaggle", side_effect=StartCancelled("aborted")) as m_start,
+            patch("gpubindr.proxy.fetch_account_quota", return_value=low_q),
+            patch("gpubindr.proxy.select_best_account", return_value=(cfg.kaggle_accounts[1], high_q)),
+            patch("gpubindr.proxy.update_config"),
+            patch("gpubindr.proxy.stop_kaggle_remote") as m_stop,
+            patch("gpubindr.proxy.start_kaggle", side_effect=StartCancelled("aborted")) as m_start,
         ):
             res = _rotate_kaggle_if_low(cfg, active, cancel_evt=cancel_evt, rotating_evt=rotating_evt)
             assert res is False
@@ -231,10 +231,10 @@ def test_persistent_start_resume_and_cancel() -> None:
             started_at=time.time(),
         )
         with (
-            patch("gpu_router.proxy.load_config", return_value=cfg),
-            patch("gpu_router.proxy.wait_for_kaggle_ready", return_value=fake_up) as m_wait,
-            patch("gpu_router.proxy.start_kaggle") as m_push,
-            patch("gpu_router.proxy.sync_opencode_context_if_registered"),
+            patch("gpubindr.proxy.load_config", return_value=cfg),
+            patch("gpubindr.proxy.wait_for_kaggle_ready", return_value=fake_up) as m_wait,
+            patch("gpubindr.proxy.start_kaggle") as m_push,
+            patch("gpubindr.proxy.sync_opencode_context_if_registered"),
         ):
             _run_background_start(resume_pending=pending)
             m_wait.assert_called_once()
@@ -249,7 +249,7 @@ def test_persistent_start_resume_and_cancel() -> None:
         try:
             rs = httpx.get(f"http://127.0.0.1:{px_port}/__router/status")
             assert rs.status_code == 200 and rs.json()["pending"]["kernel_id"] == "u1/gpu-router-2t4"
-            with patch("gpu_router.proxy.cancel_kaggle_pending_kernel", return_value=(True, "Deleted u1/gpu-router-2t4")) as m_cancel:
+            with patch("gpubindr.proxy.cancel_kaggle_pending_kernel", return_value=(True, "Deleted u1/gpu-router-2t4")) as m_cancel:
                 rc = httpx.post(f"http://127.0.0.1:{px_port}/__router/cancel-start")
                 assert rc.status_code == 200 and "Deleted" in rc.json()["message"]
                 m_cancel.assert_called_once()
@@ -281,8 +281,8 @@ def test_dead_colab_session_detection() -> None:
     try:
         cfg = load_config()
         with (
-            patch("gpu_router.proxy.ensure_colab_tunnel_running", return_value=True),
-            patch("gpu_router.proxy.httpx.get", side_effect=httpx.ConnectError("down")),
+            patch("gpubindr.proxy.ensure_colab_tunnel_running", return_value=True),
+            patch("gpubindr.proxy.httpx.get", side_effect=httpx.ConnectError("down")),
         ):
             assert _check_colab_health_tick(cfg, active, fail_state, max_fails=3) is False
             assert _check_colab_health_tick(cfg, active, fail_state, max_fails=3) is False

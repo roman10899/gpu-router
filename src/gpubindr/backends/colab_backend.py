@@ -24,9 +24,9 @@ from typing import Callable, Iterator
 
 import httpx
 
-from gpu_router.backends import QuotaInfo
-from gpu_router.catalog import ModelProfile
-from gpu_router.config import (
+from gpubindr.backends import QuotaInfo
+from gpubindr.catalog import ModelProfile
+from gpubindr.config import (
     COLAB_ACCOUNTS_DIR,
     CONFIG_DIR,
     LOGS_DIR,
@@ -37,8 +37,8 @@ from gpu_router.config import (
     update_state,
     validate_account_name,
 )
-from gpu_router.logging_utils import get_logger
-from gpu_router.platform_utils import (
+from gpubindr.logging_utils import get_logger
+from gpubindr.platform_utils import (
     file_lock,
     find_cli,
     is_pid_alive,
@@ -51,7 +51,7 @@ from gpu_router.platform_utils import (
     terminate_pid,
 )
 
-log = get_logger("gpu_router.colab")
+log = get_logger("gpubindr.colab")
 
 COLAB_SCRIPT_PATH = Path(__file__).resolve().parent.parent / "remote" / "colab_server.sh"
 COLAB_SSH_KEY = Path.home() / ".ssh" / "id_ed25519_colab"
@@ -267,7 +267,7 @@ def fetch_colab_account_quota(account: ColabAccount, interactive: bool = False) 
 
 
 def fetch_colab_quota() -> QuotaInfo:
-    from gpu_router.config import load_config
+    from gpubindr.config import load_config
     cfg = load_config()
     if not cfg.colab_accounts:
         return QuotaInfo(provider="colab", account="default", ok=False, error="no accounts")
@@ -353,7 +353,7 @@ def ensure_colab_tunnel_running(cfg: RouterConfig, active: ActiveUpstream) -> bo
     log_fh = open(tunnel_log, "a", encoding="utf-8")
     try:
         proc = popen_detached(
-            [sys.executable, "-m", "gpu_router", "colab-tunnel-serve", cfg_path, session, str(key)],
+            [sys.executable, "-m", "gpubindr", "colab-tunnel-serve", cfg_path, session, str(key)],
             stdout=log_fh,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
@@ -562,7 +562,7 @@ def start_colab(
         log_fh = open(tunnel_log, "w", encoding="utf-8")
         try:
             proc = popen_detached(
-                [sys.executable, "-m", "gpu_router", "colab-tunnel-serve", cfg_path, session, str(key)],
+                [sys.executable, "-m", "gpubindr", "colab-tunnel-serve", cfg_path, session, str(key)],
                 stdout=log_fh,
                 stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL,

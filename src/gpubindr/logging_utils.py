@@ -8,19 +8,19 @@ from logging.handlers import RotatingFileHandler
 _CONFIGURED = False
 
 
-def get_logger(name: str = "gpu_router") -> logging.Logger:
+def get_logger(name: str = "gpubindr") -> logging.Logger:
     """Return a logger backed by a rotating UTF-8 file under LOGS_DIR."""
     global _CONFIGURED
-    root = logging.getLogger("gpu_router")
+    root = logging.getLogger("gpubindr")
     if not _CONFIGURED:
         root.setLevel(logging.DEBUG)
         root.propagate = False
         try:
-            from gpu_router.config import LOGS_DIR
+            from gpubindr.config import LOGS_DIR
 
             LOGS_DIR.mkdir(parents=True, exist_ok=True)
             handler = RotatingFileHandler(
-                LOGS_DIR / "gpu-router.log",
+                LOGS_DIR / "gpubindr.log",
                 maxBytes=1_000_000,
                 backupCount=2,
                 encoding="utf-8",

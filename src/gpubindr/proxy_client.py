@@ -8,12 +8,12 @@ import time
 
 import httpx
 
-from gpu_router.backends.kaggle_backend import cancel_kaggle_pending_kernel
-from gpu_router.config import LOGS_DIR, RouterConfig, find_kaggle_account, load_state, update_state
-from gpu_router.logging_utils import get_logger
-from gpu_router.platform_utils import is_pid_alive, popen_detached, terminate_pid
+from gpubindr.backends.kaggle_backend import cancel_kaggle_pending_kernel
+from gpubindr.config import LOGS_DIR, RouterConfig, find_kaggle_account, load_state, update_state
+from gpubindr.logging_utils import get_logger
+from gpubindr.platform_utils import is_pid_alive, popen_detached, terminate_pid
 
-log = get_logger("gpu_router.proxy_client")
+log = get_logger("gpubindr.proxy_client")
 PROXY_LOG = LOGS_DIR / "proxy.log"
 
 
@@ -38,7 +38,7 @@ def ensure_proxy_running(cfg: RouterConfig) -> bool:
     log_fh = open(PROXY_LOG, "a", encoding="utf-8")
     try:
         popen_detached(
-            [sys.executable, "-m", "gpu_router", "proxy-serve"],
+            [sys.executable, "-m", "gpubindr", "proxy-serve"],
             stdout=log_fh,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,

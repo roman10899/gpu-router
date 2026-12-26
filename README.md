@@ -1,10 +1,10 @@
 <div align="center">
 
-# gpu-router
+# gpubindr
 
 **Turn free Kaggle (`2× T4`) & Google Colab (`1× T4`) quotas into one fast, persistent OpenAI-compatible LLM endpoint for OpenCode.**
 
-[![Release](https://img.shields.io/github/v/release/roman10899/gpu-router)](https://github.com/roman10899/gpu-router/releases)
+[![Release](https://img.shields.io/github/v/release/roman10899/gpubindr)](https://github.com/roman10899/gpubindr/releases)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](#installation)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -13,16 +13,18 @@
 
 </div>
 
+> *Formerly `gpu-router` — the `gpu-router` CLI alias and existing config directory remain fully supported.*
+>
 > **60-Second Quickstart:**
 > ```bash
-> uv tool install git+https://github.com/roman10899/gpu-router.git
-> gpu-router setup   # installs kaggle/colab CLIs, connects account, links OpenCode
-> gpu-router         # launch TUI and press Enter on Start
+> uv tool install git+https://github.com/roman10899/gpubindr.git
+> gpubindr setup   # installs kaggle/colab CLIs, connects account, links OpenCode
+> gpubindr         # launch TUI and press Enter on Start
 > ```
 
 <div align="center">
 
-![gpu-router TUI demo](assets/demo.gif)
+![gpubindr TUI demo](assets/demo.gif)
 
 </div>
 
@@ -35,7 +37,7 @@ OpenCode / any OpenAI client
         │  http://127.0.0.1:18100/v1   (fixed URL, fixed model: gpu-router/uncensored)
         ▼
 ┌────────────────────────────────────┐
-│      gpu-router Local Proxy        │  • keep-alive HTTP/SSE pooling
+│       gpubindr Local Proxy         │  • keep-alive HTTP/SSE pooling
 │  (auto URL sync + quota watcher)   │  • flock-safe state & optional Bearer auth
 └──────────────┬─────────────────────┘
                │
@@ -59,13 +61,13 @@ OpenCode / any OpenAI client
 - **Cancel queued Kaggle runs** — cancelling a `QUEUED` or pre-ready Kaggle startup tears down the managed kernel (`kaggle kernels delete -y`, guarded by `managed_slug`) so you don't burn quota waiting.
 - **Minimal, zero-lag OpenCode-style TUI** — launches in **~35–45 ms** with zero blocking calls on the UI thread.
 - **Multi-account Kaggle pooling** — connect 2, 3, or N Kaggle accounts (30 GPU hrs/week each!), check combined quotas in parallel, and auto-rotate mid-session using `most_remaining`, `soonest_refresh`, or `priority`.
-- **Cancellable auto-rotation** — `gpu-router down` (or Stop in the TUI) sends `POST /__router/cancel-rotate` to abort any in-progress quota rotation before another kernel launches.
+- **Cancellable auto-rotation** — `gpubindr down` (or Stop in the TUI) sends `POST /__router/cancel-rotate` to abort any in-progress quota rotation before another kernel launches.
 - **Multi-account Google Colab Free pooling** — isolated session files and encrypted per-account OAuth slots in your OS keyring (SecretService/KWallet on Linux, Keychain on macOS, Credential Locker on Windows).
-- **One-click OpenCode patching** — sets or restores `gpu-router/uncensored` directly from the TUI (or `gpu-router opencode init`) while preserving your existing providers (e.g. OpenRouter).
-- **Instant remote shutdown from CLI** — `gpu-router down` calls a Bearer-protected `POST /__control/shutdown` endpoint so Kaggle kernels stop cleanly in ~1s without opening a browser.
-- **Idle auto-shutdown** — both Kaggle and Colab remote wrappers self-terminate after `idle_minutes` (default `120m` / `2h`, configurable in TUI **Settings** or `gpu-router config set idle_minutes N`; set `0` to disable).
+- **One-click OpenCode patching** — sets or restores `gpu-router/uncensored` directly from the TUI (or `gpubindr opencode init`) while preserving your existing providers (e.g. OpenRouter).
+- **Instant remote shutdown from CLI** — `gpubindr down` calls a Bearer-protected `POST /__control/shutdown` endpoint so Kaggle kernels stop cleanly in ~1s without opening a browser.
+- **Idle auto-shutdown** — both Kaggle and Colab remote wrappers self-terminate after `idle_minutes` (default `120m` / `2h`, configurable in TUI **Settings** or `gpubindr config set idle_minutes N`; set `0` to disable).
 - **Live `cloudflared` URL rotation** — keeps a detached `kaggle kernels logs -f` stream alive and hot-swaps the tunnel URL automatically if it drops.
-- **Private Kaggle Dataset caching** — mount GGUF weights from `/kaggle/input/` with `0s` download time using `gpu-router cache link <model> <owner/slug> --account <name>` (scoped per account so private datasets never leak across accounts).
+- **Private Kaggle Dataset caching** — mount GGUF weights from `/kaggle/input/` with `0s` download time using `gpubindr cache link <model> <owner/slug> --account <name>` (scoped per account so private datasets never leak across accounts).
 - **Startup quality checks** — non-fatal text speed (`predicted_per_second`) and OpenAI JSON tool-call smoke tests.
 
 ---
@@ -83,7 +85,7 @@ Measured end-to-end through `http://127.0.0.1:18100/v1` → Cloudflare Quick Tun
 | **Security (ReDoS example + fix)** | `qwen3-coder-30b` | **81.2 tok/s** · zero refusals |
 | **OpenCode CLI** (`opencode run -m gpu-router/uncensored`) | `qwen3-coder-30b` | **`OPENCODE_OK`** |
 | **VRAM usage** (`ctx=32768`) | `qwen3-coder-30b` | GPU0: `10.2 / 15.4 GiB` · GPU1: `9.7 / 15.4 GiB` |
-| **Remote shutdown (`gpu-router down`)** | `qwen3-coder-30b` | **`~1s`** → `KernelWorkerStatus.COMPLETE` |
+| **Remote shutdown (`gpubindr down`)** | `qwen3-coder-30b` | **`~1s`** → `KernelWorkerStatus.COMPLETE` |
 
 ### Live Benchmark (Free Google Colab `1× Tesla T4`, Windows 11)
 
@@ -131,7 +133,7 @@ Measured end-to-end through `http://127.0.0.1:18100/v1` → OpenSSH tunnel → C
 
 ```bash
 # Install from GitHub with uv (recommended)
-uv tool install git+https://github.com/roman10899/gpu-router.git
+uv tool install git+https://github.com/roman10899/gpubindr.git
 
 # Install provider CLIs if you don't have them yet
 uv tool install kaggle
@@ -141,8 +143,8 @@ uv tool install google-colab-cli   # optional
 Or install from source:
 
 ```bash
-git clone https://github.com/roman10899/gpu-router.git
-cd gpu-router
+git clone https://github.com/roman10899/gpubindr.git
+cd gpubindr
 uv tool install --editable .
 ```
 
@@ -157,7 +159,7 @@ uv tool install --editable .
 kaggle auth login
 
 # 2. Launch the interactive TUI (or use CLI commands directly)
-gpu-router
+gpubindr
 ```
 
 In the TUI:
@@ -172,39 +174,39 @@ In the TUI:
 
 ```bash
 # Interface
-gpu-router                                   # Open minimal TUI menu
-gpu-router help                              # Styled command reference
+gpubindr                                   # Open minimal TUI menu
+gpubindr help                              # Styled command reference
 
 # GPU Lifecycle
-gpu-router up [model] [--provider auto|kaggle|colab|openrouter] [--ctx N]
-gpu-router down [--stop-proxy]               # Instant remote stop via /__control/shutdown
-gpu-router switch <kaggle|colab|openrouter>
-gpu-router status                            # Live status, tok/s, VRAM, idle countdown
-gpu-router quota                             # Parallel quota check across all accounts
-gpu-router models                            # List verified uncensored GGUF models
-gpu-router logs [--proxy] [-n 80]
+gpubindr up [model] [--provider auto|kaggle|colab|openrouter] [--ctx N]
+gpubindr down [--stop-proxy]               # Instant remote stop via /__control/shutdown
+gpubindr switch <kaggle|colab|openrouter>
+gpubindr status                            # Live status, tok/s, VRAM, idle countdown
+gpubindr quota                             # Parallel quota check across all accounts
+gpubindr models                            # List verified uncensored GGUF models
+gpubindr logs [--proxy] [-n 80]
 
 # Multi-Account Pools (Kaggle + Colab)
-gpu-router account list
-gpu-router account add kaggle work           # Isolated KAGGLE_CONFIG_DIR
-gpu-router account add colab acc2            # Encrypted OS keyring slot
-gpu-router account toggle <name> --on|--off
-gpu-router account remove <name> [-p kaggle|colab]
-gpu-router account strategy <most_remaining|soonest_refresh|priority>
+gpubindr account list
+gpubindr account add kaggle work           # Isolated KAGGLE_CONFIG_DIR
+gpubindr account add colab acc2            # Encrypted OS keyring slot
+gpubindr account toggle <name> --on|--off
+gpubindr account remove <name> [-p kaggle|colab]
+gpubindr account strategy <most_remaining|soonest_refresh|priority>
 
 # Private Kaggle Dataset Cache (0s model download, scoped per account)
-gpu-router cache prepare qwen3-coder-30b -o ./kaggle-cache --account default
+gpubindr cache prepare qwen3-coder-30b -o ./kaggle-cache --account default
 kaggle datasets create -p ./kaggle-cache
-gpu-router cache link qwen3-coder-30b <username>/gguf-qwen3-coder-30b --account default
-gpu-router cache list
-gpu-router cache remove qwen3-coder-30b --account default
+gpubindr cache link qwen3-coder-30b <username>/gguf-qwen3-coder-30b --account default
+gpubindr cache list
+gpubindr cache remove qwen3-coder-30b --account default
 
 # OpenCode & Config
-gpu-router opencode init [--set-default]
-gpu-router config show
-gpu-router config set idle_minutes 45
-gpu-router config set default_kaggle_model qwen3-coder-30b
-gpu-router config set require_proxy_auth true
+gpubindr opencode init [--set-default]
+gpubindr config show
+gpubindr config set idle_minutes 45
+gpubindr config set default_kaggle_model qwen3-coder-30b
+gpubindr config set require_proxy_auth true
 ```
 
 ---
@@ -214,15 +216,15 @@ gpu-router config set require_proxy_auth true
 - All Kaggle kernels are pushed with **`is_private: true`**.
 - Every remote server generates a fresh random Bearer token (`sk-kr-...` / `sk-clb-...`) protecting both inference routes and `/__control/shutdown`.
 - Colab multi-account OAuth tokens are stored exclusively in your **OS keyring** (never plaintext files).
-- For extra local hardening, run `gpu-router config set require_proxy_auth true` so even local clients on `127.0.0.1` must present `proxy_api_key` (OpenCode is already configured with it automatically).
+- For extra local hardening, run `gpubindr config set require_proxy_auth true` so even local clients on `127.0.0.1` must present `proxy_api_key` (OpenCode is already configured with it automatically).
 
 ---
 
 ## Troubleshooting
 
-- **Run diagnostics first:** `gpu-router doctor` checks proxy health, Kaggle/Colab CLIs, auth tokens, OpenSSH, OS keyring, Cloudflare DoH, OpenRouter key, `uv`/`pipx`, and OpenCode integration.
-- **Kaggle stuck in `QUEUED`:** Press `Cancel startup` in the TUI (or run `gpu-router down`). `gpu-router` deletes the managed queued kernel (`kaggle kernels delete -y`) and prints the result or a browser link fallback.
-- **Windows `python` opens Microsoft Store:** Use `uv run --no-project --with-editable . python tests/test_router.py` or install `gpu-router` with `uv tool install`.
+- **Run diagnostics first:** `gpubindr doctor` checks proxy health, Kaggle/Colab CLIs, auth tokens, OpenSSH, OS keyring, Cloudflare DoH, OpenRouter key, `uv`/`pipx`, and OpenCode integration.
+- **Kaggle stuck in `QUEUED`:** Press `Cancel startup` in the TUI (or run `gpubindr down`). `gpubindr` deletes the managed queued kernel (`kaggle kernels delete -y`) and prints the result or a browser link fallback.
+- **Windows `python` opens Microsoft Store:** Use `uv run --no-project --with-editable . python tests/test_router.py` or install `gpubindr` with `uv tool install`.
 - **Linux headless / tiling WM keyring errors:** Ensure `gnome-keyring` or `ksecretd` (KWallet 6) provides `org.freedesktop.secrets` on user D-Bus.
 
 ---

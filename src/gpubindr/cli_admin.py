@@ -13,14 +13,14 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from gpu_router.backends.colab_backend import login_colab_account
-from gpu_router.backends.kaggle_backend import (
+from gpubindr.backends.colab_backend import login_colab_account
+from gpubindr.backends.kaggle_backend import (
     fetch_account_quota,
     get_account_username,
     process_pending_cache_jobs,
 )
-from gpu_router.catalog import get_model
-from gpu_router.config import (
+from gpubindr.catalog import get_model
+from gpubindr.config import (
     CONFIG_PATH,
     KAGGLE_ACCOUNTS_DIR,
     KaggleAccount,
@@ -33,15 +33,15 @@ from gpu_router.config import (
     save_config,
     validate_account_name,
 )
-from gpu_router.opencode import register_opencode_provider
-from gpu_router.platform_utils import (
+from gpubindr.opencode import register_opencode_provider
+from gpubindr.platform_utils import (
     cli_available,
     install_provider_cli,
     provider_install_command,
     provider_install_hint,
     safe_chmod,
 )
-from gpu_router.proxy_client import ensure_proxy_running, reload_proxy_config
+from gpubindr.proxy_client import ensure_proxy_running, reload_proxy_config
 
 console = Console()
 account_app = typer.Typer(help="Manage pooled Kaggle and Colab accounts.")
@@ -116,7 +116,7 @@ def account_add(
                 console.print(f"[green]✓ {msg}[/green]")
             else:
                 console.print(f"[cyan]Install it with:[/cyan] {hint}")
-                console.print("[dim]Or run `gpu-router` TUI to install it with one click.[/dim]")
+                console.print("[dim]Or run `gpubindr` TUI to install it with one click.[/dim]")
                 raise typer.Exit(1)
         console.print(f"[cyan]Starting Colab login for [bold]{name}[/bold] (stored in OS keyring)...[/cyan]")
         try:
@@ -151,7 +151,7 @@ def account_add(
             k_ok, kaggle_bin = cli_available("kaggle")
         else:
             console.print(f"[cyan]Install it with:[/cyan] {hint}")
-            console.print("[dim]Or run `gpu-router` TUI to install it with one click.[/dim]")
+            console.print("[dim]Or run `gpubindr` TUI to install it with one click.[/dim]")
             raise typer.Exit(1)
         if not k_ok:
             console.print("[red]Kaggle CLI still not found after install; restart your terminal and try again.[/red]")
@@ -342,7 +342,7 @@ def cache_list() -> None:
     """List linked private Kaggle Datasets used for zero-download model starts."""
     cfg = load_config()
     if not cfg.kaggle_dataset_cache:
-        console.print("[dim]No dataset caches linked. Example: gpu-router cache link qwen3-coder-30b user/gguf-qwen3-coder-30b --account default[/dim]")
+        console.print("[dim]No dataset caches linked. Example: gpubindr cache link qwen3-coder-30b user/gguf-qwen3-coder-30b --account default[/dim]")
         return
     tbl = Table(title="Linked Kaggle Dataset Caches")
     tbl.add_column("Account", style="magenta", no_wrap=True)
@@ -356,7 +356,7 @@ def cache_list() -> None:
 
 @cache_app.command("link")
 def cache_link(
-    model_key: str = typer.Argument(..., help="Model key from `gpu-router models`."),
+    model_key: str = typer.Argument(..., help="Model key from `gpubindr models`."),
     dataset_ref: str = typer.Argument(..., help="Private Kaggle Dataset slug: owner/dataset-slug"),
     account: Optional[str] = typer.Option(None, "--account", "-a", help="Kaggle account name to scope this cache to."),
 ) -> None:
@@ -466,4 +466,4 @@ def cache_prepare(
     console.print(f"[green]✓ Created {p / 'dataset-metadata.json'}[/green]")
     console.print(f"  1. Place files in [bold]{p}[/bold]: {', '.join([m.filename, *m.extra_files])}")
     console.print(f"  2. Upload (private): [cyan]kaggle datasets create -p {p}[/cyan]")
-    console.print(f"  3. Link it: [cyan]gpu-router cache link {model_key} {user}/{slug}{acc_flag}[/cyan]")
+    console.print(f"  3. Link it: [cyan]gpubindr cache link {model_key} {user}/{slug}{acc_flag}[/cyan]")

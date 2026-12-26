@@ -1,6 +1,12 @@
 # Changelog
 
-All notable changes to `gpu-router` are documented in this file.
+All notable changes to `gpubindr` (formerly `gpu-router`) are documented in this file.
+
+## [Unreleased]
+
+### Changed
+- Renamed package, CLI, and repository from `gpu-router` to `gpubindr`. Backwards compatibility is preserved for the `gpu-router` CLI alias, existing `gpu-router` config directories, `GPU_ROUTER_HOME`, OS keyring service (`gpu-router-colab`), and OpenCode provider ID (`gpu-router`).
+- Modularized internals (`logging_utils.py`, `proxy_client.py`, `tui_screens.py`, `kaggle_cache.py`, `cli_admin.py`), added dead Colab session detection, `gpubindr setup` wizard, animated TUI demo (`assets/demo.gif`), and split pytest suite.
 
 ## [0.1.3] - 2026-12-26
 

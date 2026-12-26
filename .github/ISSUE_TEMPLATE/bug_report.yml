@@ -14,7 +14,7 @@ body:
     attributes:
       label: Steps to reproduce
       placeholder: |
-        1. Run `gpu-router ...`
+        1. Run `gpubindr ...`
         2. Press ...
         3. See error ...
     validations:
@@ -32,12 +32,12 @@ body:
   - type: input
     id: version
     attributes:
-      label: gpu-router version
-      description: Output of `gpu-router version`
+      label: gpubindr version
+      description: Output of `gpubindr version`
       placeholder: "0.1.3"
   - type: textarea
     id: doctor
     attributes:
-      label: Output of `gpu-router doctor`
+      label: Output of `gpubindr doctor`
       description: Please remove any private usernames or keys before pasting.
       render: text

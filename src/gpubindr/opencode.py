@@ -7,9 +7,9 @@ import os
 import shutil
 from pathlib import Path
 
-from gpu_router.catalog import get_model
-from gpu_router.config import CONFIG_DIR, RouterConfig, strip_jsonc
-from gpu_router.platform_utils import default_opencode_config_dir, file_lock
+from gpubindr.catalog import get_model
+from gpubindr.config import CONFIG_DIR, RouterConfig, strip_jsonc
+from gpubindr.platform_utils import default_opencode_config_dir, file_lock
 
 OPENCODE_LOCK_PATH = CONFIG_DIR / "opencode.lock"
 

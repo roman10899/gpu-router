@@ -34,7 +34,7 @@ jobs:
         shell: python
         run: |
           from pathlib import Path
-          for p in [*Path("src/gpu_router/remote").glob("*")]:
+          for p in [*Path("src/gpubindr/remote").glob("*")]:
               if p.is_file():
                   data = p.read_bytes()
                   assert b"\r\n" not in data, f"CRLF found in {p}"
@@ -55,8 +55,8 @@ jobs:
           PYTHONUTF8: "0"
           PYTHONIOENCODING: ""
         run: |
-          $env:GPU_ROUTER_HOME = Join-Path $env:RUNNER_TEMP "gpu-router-ci-cp"
-          uv run --python ${{ matrix.python-version }} --no-project --with-editable . gpu-router version
-          uv run --python ${{ matrix.python-version }} --no-project --with-editable . gpu-router help
-          uv run --python ${{ matrix.python-version }} --no-project --with-editable . gpu-router models
-          uv run --python ${{ matrix.python-version }} --no-project --with-editable . gpu-router status
+          $env:GPUBINDR_HOME = Join-Path $env:RUNNER_TEMP "gpubindr-ci-cp"
+          uv run --python ${{ matrix.python-version }} --no-project --with-editable . gpubindr version
+          uv run --python ${{ matrix.python-version }} --no-project --with-editable . gpubindr help
+          uv run --python ${{ matrix.python-version }} --no-project --with-editable . gpubindr models
+          uv run --python ${{ matrix.python-version }} --no-project --with-editable . gpubindr status

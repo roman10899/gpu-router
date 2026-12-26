@@ -9,8 +9,8 @@ from pathlib import Path
 
 import httpx
 
-from gpu_router.catalog import ModelProfile
-from gpu_router.config import (
+from gpubindr.catalog import ModelProfile
+from gpubindr.config import (
     CACHE_JOBS_LOCK_PATH,
     CACHE_JOBS_PATH,
     LOGS_DIR,
@@ -20,15 +20,15 @@ from gpu_router.config import (
     cache_key_for,
     update_config,
 )
-from gpu_router.logging_utils import get_logger
-from gpu_router.platform_utils import file_lock, no_window_kwargs
+from gpubindr.logging_utils import get_logger
+from gpubindr.platform_utils import file_lock, no_window_kwargs
 
-log = get_logger("gpu_router.kaggle_cache")
+log = get_logger("gpubindr.kaggle_cache")
 
 
 def _kb():
     # Lazy reference preserves test patches targeting gpu_router.backends.kaggle_backend.*
-    from gpu_router.backends import kaggle_backend
+    from gpubindr.backends import kaggle_backend
 
     return kaggle_backend
 
@@ -255,7 +255,7 @@ def _check_dataset_ready(account: KaggleAccount, dataset_ref: str) -> str:
 
 def process_pending_cache_jobs(cfg: RouterConfig | None = None) -> list[str]:
     """Check kernel logs for completed GCS uploads, finalize private datasets, and link once ready."""
-    from gpu_router.config import find_kaggle_account, load_config
+    from gpubindr.config import find_kaggle_account, load_config
 
     kb = _kb()
     cur_cfg = cfg or load_config()

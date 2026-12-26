@@ -15,9 +15,9 @@ from typing import Callable
 
 import httpx
 
-from gpu_router.backends import QuotaInfo
-from gpu_router.catalog import ModelProfile
-from gpu_router.config import (
+from gpubindr.backends import QuotaInfo
+from gpubindr.catalog import ModelProfile
+from gpubindr.config import (
     CACHE_JOBS_PATH,  # noqa: F401
     LOGS_DIR,
     ActiveUpstream,
@@ -28,8 +28,8 @@ from gpu_router.config import (
     update_config,
     update_state,
 )
-from gpu_router.logging_utils import get_logger
-from gpu_router.platform_utils import (
+from gpubindr.logging_utils import get_logger
+from gpubindr.platform_utils import (
     find_cli,
     is_pid_alive,
     no_window_kwargs,
@@ -38,7 +38,7 @@ from gpu_router.platform_utils import (
     terminate_pid,
 )
 
-log = get_logger("gpu_router.kaggle")
+log = get_logger("gpubindr.kaggle")
 REMOTE_SCRIPT_PATH = Path(__file__).resolve().parent.parent / "remote" / "kaggle_server.py"
 
 
@@ -384,7 +384,7 @@ def _kaggle_python() -> str:
     return sys.executable
 
 
-from gpu_router.backends.kaggle_cache import (  # noqa: E402, F401
+from gpubindr.backends.kaggle_cache import (  # noqa: E402, F401
     _check_dataset_ready,
     _load_cache_jobs_unlocked,
     fetch_hf_file_sizes,

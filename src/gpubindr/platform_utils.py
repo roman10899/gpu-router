@@ -63,9 +63,9 @@ def resolve_doh_ipv4(hostname: str) -> str | None:
                     _DOH_CACHE[hostname] = (ip, now + ttl)
                 return ip
     except Exception as exc:
-        from gpu_router.logging_utils import get_logger
+        from gpubindr.logging_utils import get_logger
 
-        get_logger("gpu_router.platform").debug("DoH lookup failed for %s: %s", hostname, exc)
+        get_logger("gpubindr.platform").debug("DoH lookup failed for %s: %s", hostname, exc)
     return None
 
 
@@ -84,21 +84,40 @@ def rewrite_url_with_doh(url: str) -> tuple[str, dict[str, str], dict[str, objec
 
 
 def default_config_dir() -> Path:
-    """Return platform-appropriate config directory, preserving legacy ~/.config/gpu-router."""
-    env_override = os.environ.get("GPU_ROUTER_HOME")
+    """Return platform-appropriate config dir, preserving legacy gpu-router locations."""
+    env_override = os.environ.get("GPUBINDR_HOME") or os.environ.get("GPU_ROUTER_HOME")
     if env_override:
         return Path(env_override).expanduser()
-    legacy = Path.home() / ".config" / "gpu-router"
-    if legacy.exists():
-        return legacy
     if IS_WINDOWS:
         appdata = os.environ.get("APPDATA")
         if appdata:
-            return Path(appdata) / "gpu-router"
+            cur = Path(appdata) / "gpubindr"
+            legacy_win = Path(appdata) / "gpu-router"
+            if cur.exists():
+                return cur
+            if legacy_win.exists():
+                return legacy_win
     xdg = os.environ.get("XDG_CONFIG_HOME")
     if xdg:
-        return Path(xdg) / "gpu-router"
-    return legacy
+        cur_xdg = Path(xdg) / "gpubindr"
+        legacy_xdg = Path(xdg) / "gpu-router"
+        if cur_xdg.exists():
+            return cur_xdg
+        if legacy_xdg.exists():
+            return legacy_xdg
+    cur_home = Path.home() / ".config" / "gpubindr"
+    legacy_home = Path.home() / ".config" / "gpu-router"
+    if cur_home.exists():
+        return cur_home
+    if legacy_home.exists():
+        return legacy_home
+    if IS_WINDOWS:
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            return Path(appdata) / "gpubindr"
+    if xdg:
+        return Path(xdg) / "gpubindr"
+    return cur_home
 
 
 def default_opencode_config_dir() -> Path:
@@ -394,9 +413,9 @@ def keyring_get(service: str, account: str) -> str | None:
         if val:
             return val.strip()
     except Exception as exc:
-        from gpu_router.logging_utils import get_logger
+        from gpubindr.logging_utils import get_logger
 
-        get_logger("gpu_router.platform").debug("keyring_get failed for %s/%s: %s", service, account, exc)
+        get_logger("gpubindr.platform").debug("keyring_get failed for %s/%s: %s", service, account, exc)
     if IS_LINUX and shutil.which("secret-tool"):
         try:
             res = subprocess.run(
@@ -422,9 +441,9 @@ def keyring_set(service: str, account: str, value: str, label: str = "") -> bool
         keyring.set_password(service, account, value)
         return True
     except Exception as exc:
-        from gpu_router.logging_utils import get_logger
+        from gpubindr.logging_utils import get_logger
 
-        get_logger("gpu_router.platform").warning("keyring_set failed for %s/%s: %s", service, account, exc)
+        get_logger("gpubindr.platform").warning("keyring_set failed for %s/%s: %s", service, account, exc)
     if IS_LINUX and shutil.which("secret-tool"):
         try:
             res = subprocess.run(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 
-from gpu_router.config import ActiveUpstream, RouterConfig, resolve_openrouter_api_key
+from gpubindr.config import ActiveUpstream, RouterConfig, resolve_openrouter_api_key
 
 
 def build_openrouter_upstream(cfg: RouterConfig) -> ActiveUpstream | None:

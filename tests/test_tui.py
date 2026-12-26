@@ -6,8 +6,8 @@ import asyncio
 import time
 from unittest.mock import patch
 
-from gpu_router.config import PendingStart, RouterConfig, load_state, save_state, update_state
-from gpu_router.tui import (
+from gpubindr.config import PendingStart, RouterConfig, load_state, save_state, update_state
+from gpubindr.tui import (
     AccountsScreen,
     GpuRouterApp,
     InstallScreen,
@@ -19,12 +19,12 @@ from gpu_router.tui import (
 
 def _tui_mocks():
     return (
-        patch("gpu_router.tui.ensure_proxy_running", return_value=True),
-        patch("gpu_router.tui.is_proxy_running", return_value=True),
-        patch("gpu_router.tui.fetch_all_quotas", return_value=[]),
-        patch("gpu_router.tui.get_proxy_status", return_value={"ok": True, "starting": False, "pending": None}),
-        patch("gpu_router.tui_screens.fetch_all_quotas", return_value=[]),
-        patch("gpu_router.tui_screens.fetch_all_colab_quotas", return_value=[]),
+        patch("gpubindr.tui.ensure_proxy_running", return_value=True),
+        patch("gpubindr.tui.is_proxy_running", return_value=True),
+        patch("gpubindr.tui.fetch_all_quotas", return_value=[]),
+        patch("gpubindr.tui.get_proxy_status", return_value={"ok": True, "starting": False, "pending": None}),
+        patch("gpubindr.tui_screens.fetch_all_quotas", return_value=[]),
+        patch("gpubindr.tui_screens.fetch_all_colab_quotas", return_value=[]),
     )
 
 
@@ -61,9 +61,9 @@ def test_tui_missing_cli_install_screen() -> None:
         m1, m2, m3, m4, m5, m6 = _tui_mocks()
         with (
             m1, m2, m3, m4, m5, m6,
-            patch("gpu_router.tui.cli_available", return_value=(False, "__nonexistent__")),
-            patch("gpu_router.tui_screens.cli_available", return_value=(False, "__nonexistent__")),
-            patch("gpu_router.tui.register_opencode_provider") as m_reg,
+            patch("gpubindr.tui.cli_available", return_value=(False, "__nonexistent__")),
+            patch("gpubindr.tui_screens.cli_available", return_value=(False, "__nonexistent__")),
+            patch("gpubindr.tui.register_opencode_provider") as m_reg,
         ):
             async with app.run_test(size=(100, 30)) as pilot:
                 await pilot.pause(0.05)
@@ -92,7 +92,7 @@ def test_tui_missing_cli_install_screen() -> None:
                 await pilot.press("enter")
                 await pilot.pause(0.05)
                 assert isinstance(app.screen, InstallScreen)
-                with patch("gpu_router.tui_screens.install_provider_cli", return_value=(True, "Installed Kaggle CLI")) as m_inst:
+                with patch("gpubindr.tui_screens.install_provider_cli", return_value=(True, "Installed Kaggle CLI")) as m_inst:
                     await pilot.press("enter")
                     await pilot.pause(0.1)
                     m_inst.assert_called_once_with("kaggle")
@@ -121,7 +121,7 @@ def test_tui_shows_pending_queued_state() -> None:
             m1, m2, m3, _m4, m5, m6 = _tui_mocks()
             with (
                 m1, m2, m3, m5, m6,
-                patch("gpu_router.tui.get_proxy_status", return_value={"ok": True, "starting": True, "pending": pending.model_dump()}),
+                patch("gpubindr.tui.get_proxy_status", return_value={"ok": True, "starting": True, "pending": pending.model_dump()}),
             ):
                 async with app.run_test(size=(100, 30)) as pilot:
                     await pilot.pause(0.05)

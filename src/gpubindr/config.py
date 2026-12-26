@@ -12,7 +12,7 @@ from typing import Any, Callable, Iterator, Literal
 
 from pydantic import BaseModel, Field
 
-from gpu_router.platform_utils import (
+from gpubindr.platform_utils import (
     default_colab_sessions_path,
     default_config_dir,
     default_opencode_config_dir,
@@ -237,9 +237,9 @@ def detect_default_kaggle_username(cfg_dir: Path) -> str:
             if d.get("username"):
                 return str(d["username"]).strip()
         except Exception as exc:
-            from gpu_router.logging_utils import get_logger
+            from gpubindr.logging_utils import get_logger
 
-            get_logger("gpu_router.config").debug("Failed reading kaggle.json: %s", exc)
+            get_logger("gpubindr.config").debug("Failed reading kaggle.json: %s", exc)
     return ""
 
 
@@ -307,9 +307,9 @@ def _read_state_unlocked() -> RouterState:
         try:
             return RouterState.model_validate(json.loads(STATE_PATH.read_text(encoding="utf-8")))
         except Exception as exc:
-            from gpu_router.logging_utils import get_logger
+            from gpubindr.logging_utils import get_logger
 
-            get_logger("gpu_router.config").warning("Failed loading state.json (resetting): %s", exc)
+            get_logger("gpubindr.config").warning("Failed loading state.json (resetting): %s", exc)
     return RouterState()
 
 
@@ -400,7 +400,7 @@ def resolve_openrouter_api_key(cfg: RouterConfig) -> str:
                 if key and not str(key).startswith("{env:"):
                     return str(key).strip()
             except Exception as exc:
-                from gpu_router.logging_utils import get_logger
+                from gpubindr.logging_utils import get_logger
 
-                get_logger("gpu_router.config").debug("Failed reading OpenCode config %s: %s", p, exc)
+                get_logger("gpubindr.config").debug("Failed reading OpenCode config %s: %s", p, exc)
     return ""

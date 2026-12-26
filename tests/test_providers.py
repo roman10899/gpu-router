@@ -11,11 +11,11 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
-from gpu_router.backends import QuotaInfo
-from gpu_router.backends import colab_backend as cb
-from gpu_router.backends import kaggle_backend as kb
-from gpu_router.catalog import get_model
-from gpu_router.config import (
+from gpubindr.backends import QuotaInfo
+from gpubindr.backends import colab_backend as cb
+from gpubindr.backends import kaggle_backend as kb
+from gpubindr.catalog import get_model
+from gpubindr.config import (
     CONFIG_PATH,
     ColabAccount,
     KaggleAccount,
@@ -27,7 +27,7 @@ from gpu_router.config import (
     load_state,
     save_state,
 )
-from gpu_router.platform_utils import rewrite_url_with_doh
+from gpubindr.platform_utils import rewrite_url_with_doh
 
 
 def test_kaggle_and_colab_account_pools() -> None:
@@ -46,7 +46,7 @@ def test_kaggle_and_colab_account_pools() -> None:
         QuotaInfo("kaggle", "k1", "u1", 26.0, 4.0, 30.0, "2026-12-26T00:00:00Z", ok=True),
         QuotaInfo("kaggle", "k2", "u2", 5.0, 25.0, 30.0, "2026-12-30T00:00:00Z", ok=True),
     ]
-    with patch("gpu_router.backends.kaggle_backend.fetch_all_quotas", return_value=mock_q):
+    with patch("gpubindr.backends.kaggle_backend.fetch_all_quotas", return_value=mock_q):
         cfg.kaggle_selection_strategy = "most_remaining"
         assert kb.select_best_account(cfg)[0].name == "k2"
         cfg.kaggle_selection_strategy = "soonest_refresh"
@@ -172,7 +172,7 @@ def test_kaggle_quota_json_and_arg_filter() -> None:
 def test_doh_rewrite_and_key_redaction() -> None:
     assert rewrite_url_with_doh("https://example.com/v1/models") is None
     assert rewrite_url_with_doh("http://abc.trycloudflare.com/health") is None
-    with patch("gpu_router.platform_utils.resolve_doh_ipv4", return_value="104.16.231.132"):
+    with patch("gpubindr.platform_utils.resolve_doh_ipv4", return_value="104.16.231.132"):
         res = rewrite_url_with_doh("https://demo-tunnel.trycloudflare.com/v1/chat/completions")
         assert res == (
             "https://104.16.231.132/v1/chat/completions",

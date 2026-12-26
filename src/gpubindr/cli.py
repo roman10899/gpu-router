@@ -13,8 +13,8 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from gpu_router import __version__
-from gpu_router.backends.colab_backend import (
+from gpubindr import __version__
+from gpubindr.backends.colab_backend import (
     fetch_all_colab_quotas,
     get_colab_remote_status,
     run_colab_tunnel_loop,
@@ -22,7 +22,7 @@ from gpu_router.backends.colab_backend import (
     start_colab,
     stop_colab,
 )
-from gpu_router.backends.kaggle_backend import (
+from gpubindr.backends.kaggle_backend import (
     fetch_account_quota,
     fetch_all_quotas,
     get_kaggle_remote_status,
@@ -30,10 +30,10 @@ from gpu_router.backends.kaggle_backend import (
     start_kaggle,
     stop_kaggle_remote,
 )
-from gpu_router.backends.openrouter_backend import build_openrouter_upstream
-from gpu_router.catalog import MODELS, get_model
-from gpu_router.cli_admin import account_add, account_app, cache_app, config_app, opencode_app
-from gpu_router.config import (
+from gpubindr.backends.openrouter_backend import build_openrouter_upstream
+from gpubindr.catalog import MODELS, get_model
+from gpubindr.cli_admin import account_add, account_app, cache_app, config_app, opencode_app
+from gpubindr.config import (
     LOGS_DIR,
     RouterConfig,
     find_colab_account,
@@ -44,8 +44,8 @@ from gpu_router.config import (
     update_config,
     update_state,
 )
-from gpu_router.opencode import register_opencode_provider, sync_opencode_context_if_registered
-from gpu_router.platform_utils import (
+from gpubindr.opencode import register_opencode_provider, sync_opencode_context_if_registered
+from gpubindr.platform_utils import (
     cli_available,
     configure_stdio_utf8,
     find_cli,
@@ -53,7 +53,7 @@ from gpu_router.platform_utils import (
     provider_install_command,
     provider_install_hint,
 )
-from gpu_router.proxy import (
+from gpubindr.proxy import (
     PROXY_LOG,
     cancel_proxy_start_with_message,
     cancel_rotation,
@@ -67,7 +67,7 @@ from gpu_router.proxy import (
 configure_stdio_utf8()
 
 app = typer.Typer(
-    name="gpu-router",
+    name="gpubindr",
     help="Multi-account Kaggle 2xT4 + Colab Free T4 + OpenRouter router for OpenCode.",
     invoke_without_command=True,
 )
@@ -83,14 +83,14 @@ console = Console()
 def _default_entry(ctx: typer.Context) -> None:
     """Launch the interactive TUI dashboard when called without a subcommand."""
     if ctx.invoked_subcommand is None:
-        from gpu_router.tui import run_tui
+        from gpubindr.tui import run_tui
         run_tui()
 
 
 @app.command("ui")
 def ui_cmd() -> None:
     """Open the full-screen interactive TUI dashboard."""
-    from gpu_router.tui import run_tui
+    from gpubindr.tui import run_tui
     run_tui()
 
 
@@ -180,13 +180,13 @@ def _print_ready(cfg: RouterConfig, upstream) -> None:
     if upstream.kernel_id:
         body.append("\nKernel     : ", style="dim")
         body.append(f"https://www.kaggle.com/code/{upstream.kernel_id}")
-    console.print(Panel(body, title="[bold green]● gpu-router READY[/bold green]", border_style="green"))
+    console.print(Panel(body, title="[bold green]● gpubindr READY[/bold green]", border_style="green"))
 
 
 @app.command()
 def version() -> None:
     """Show gpu-router version."""
-    console.print(f"gpu-router {__version__}")
+    console.print(f"gpubindr {__version__}")
 
 
 @app.command("help")
@@ -195,40 +195,40 @@ def help_cmd() -> None:
     body = Text()
     body.append("Interface\n", style="bold #fab283")
     body.append("  gpu-router                              open TUI menu\n")
-    body.append("  gpu-router ui                           same as above\n")
-    body.append("  gpu-router setup                        guided first-run wizard\n")
-    body.append("  gpu-router help                         this reference\n\n")
+    body.append("  gpubindr ui                           same as above\n")
+    body.append("  gpubindr setup                        guided first-run wizard\n")
+    body.append("  gpubindr help                         this reference\n\n")
 
     body.append("GPU Control\n", style="bold #fab283")
-    body.append("  gpu-router up [model] [--provider ...]  launch best available backend\n")
-    body.append("  gpu-router down [--stop-proxy]          stop remote GPU immediately\n")
+    body.append("  gpubindr up [model] [--provider ...]  launch best available backend\n")
+    body.append("  gpubindr down [--stop-proxy]          stop remote GPU immediately\n")
     body.append("  gpu-router switch <kaggle|colab|openrouter>\n")
-    body.append("  gpu-router status                       live status, tok/s, idle timer\n")
-    body.append("  gpu-router quota                        quotas across all accounts\n")
-    body.append("  gpu-router doctor                       check CLIs, auth, DNS, OpenCode\n")
-    body.append("  gpu-router env                          print OpenAI URL/key exports\n")
-    body.append("  gpu-router models                       uncensored models catalog\n")
-    body.append("  gpu-router logs [--proxy] [-n 80]       tail logs\n\n")
+    body.append("  gpubindr status                       live status, tok/s, idle timer\n")
+    body.append("  gpubindr quota                        quotas across all accounts\n")
+    body.append("  gpubindr doctor                       check CLIs, auth, DNS, OpenCode\n")
+    body.append("  gpubindr env                          print OpenAI URL/key exports\n")
+    body.append("  gpubindr models                       uncensored models catalog\n")
+    body.append("  gpubindr logs [--proxy] [-n 80]       tail logs\n\n")
 
     body.append("Account Pools (Kaggle + Colab)\n", style="bold #fab283")
-    body.append("  gpu-router account list\n")
-    body.append("  gpu-router account add kaggle <name>    add Kaggle (isolated dir)\n")
-    body.append("  gpu-router account add colab  <name>    add Colab (OS keyring slot)\n")
-    body.append("  gpu-router account toggle <name> --on|--off\n")
-    body.append("  gpu-router account remove <name> [-p kaggle|colab]\n")
-    body.append("  gpu-router account strategy <most_remaining|soonest_refresh|priority>\n\n")
+    body.append("  gpubindr account list\n")
+    body.append("  gpubindr account add kaggle <name>    add Kaggle (isolated dir)\n")
+    body.append("  gpubindr account add colab  <name>    add Colab (OS keyring slot)\n")
+    body.append("  gpubindr account toggle <name> --on|--off\n")
+    body.append("  gpubindr account remove <name> [-p kaggle|colab]\n")
+    body.append("  gpubindr account strategy <most_remaining|soonest_refresh|priority>\n\n")
 
     body.append("Private Kaggle Dataset Cache (0s download)\n", style="bold #fab283")
-    body.append("  gpu-router cache prepare <model> -o ./dir [--account <name>]\n")
-    body.append("  gpu-router cache link <model> <owner/slug> [--account <name>]\n")
-    body.append("  gpu-router cache list / remove <model> [--account <name>]\n\n")
+    body.append("  gpubindr cache prepare <model> -o ./dir [--account <name>]\n")
+    body.append("  gpubindr cache link <model> <owner/slug> [--account <name>]\n")
+    body.append("  gpubindr cache list / remove <model> [--account <name>]\n\n")
 
     body.append("OpenCode & Config\n", style="bold #fab283")
-    body.append("  gpu-router opencode init [--set-default]\n")
-    body.append("  gpu-router config show\n")
-    body.append("  gpu-router config set <key> <value>\n")
+    body.append("  gpubindr opencode init [--set-default]\n")
+    body.append("  gpubindr config show\n")
+    body.append("  gpubindr config set <key> <value>\n")
     body.append("    (idle_minutes, auto_rotate_quota, require_proxy_auth, default_*_model)\n")
-    console.print(Panel(body, title=f"[bold #fab283]gpu-router v{__version__} — help[/bold #fab283]", border_style="#fab283"))
+    console.print(Panel(body, title=f"[bold #fab283]gpubindr v{__version__} — help[/bold #fab283]", border_style="#fab283"))
 
 
 @app.command()
@@ -237,7 +237,7 @@ def setup() -> None:
     import sys
 
     console.print(Panel(
-        "[bold #fab283]gpu-router setup[/bold #fab283]\n"
+        "[bold #fab283]gpubindr setup[/bold #fab283]\n"
         "[dim]Checks CLIs, installs missing providers, links your first account & OpenCode.[/dim]",
         border_style="#fab283",
     ))
@@ -288,7 +288,7 @@ def setup() -> None:
 
     console.print("")
     doctor()
-    console.print("\n[bold green]Next:[/bold green] run [cyan]gpu-router[/cyan] (TUI) or [cyan]gpu-router up[/cyan].")
+    console.print("\n[bold green]Next:[/bold green] run [cyan]gpu-router[/cyan] (TUI) or [cyan]gpubindr up[/cyan].")
 
 
 @app.command()
@@ -297,7 +297,7 @@ def env() -> None:
     cfg = load_config()
     base = f"http://{cfg.proxy_host}:{cfg.proxy_port}/v1"
     key = cfg.proxy_api_key if cfg.require_proxy_auth else "sk-local"
-    from gpu_router.platform_utils import IS_WINDOWS
+    from gpubindr.platform_utils import IS_WINDOWS
 
     if IS_WINDOWS:
         console.print(f"$env:OPENAI_BASE_URL = \"{base}\"")
@@ -318,9 +318,9 @@ def doctor() -> None:
 
     import httpx
 
-    from gpu_router.backends.kaggle_backend import ensure_fresh_kaggle_token
-    from gpu_router.opencode import get_opencode_status
-    from gpu_router.platform_utils import keyring_get
+    from gpubindr.backends.kaggle_backend import ensure_fresh_kaggle_token
+    from gpubindr.opencode import get_opencode_status
+    from gpubindr.platform_utils import keyring_get
 
     cfg = load_config()
     rows: list[tuple[str, str, str]] = []
@@ -390,7 +390,7 @@ def doctor() -> None:
     rows.append((
         "Colab keyring",
         "[green]OK[/green]" if has_kr else "[dim]no token[/dim]",
-        "stored in OS keyring" if has_kr else "run: gpu-router account add colab default",
+        "stored in OS keyring" if has_kr else "run: gpubindr account add colab default",
     ))
 
     # 4. Cloudflare DoH fallback reachability
@@ -436,7 +436,7 @@ def doctor() -> None:
     cache_cnt = len(cfg.kaggle_dataset_cache)
     rows.append(("Dataset cache", "[green]OK[/green]" if cache_cnt else "[dim]none[/dim]", f"{cache_cnt} linked"))
 
-    tbl = Table(title=f"gpu-router v{__version__} doctor")
+    tbl = Table(title=f"gpubindr v{__version__} doctor")
     tbl.add_column("Check", style="bold", no_wrap=True)
     tbl.add_column("Status", no_wrap=True)
     tbl.add_column("Details", overflow="fold")
@@ -535,7 +535,7 @@ def quota() -> None:
 
 @app.command()
 def up(
-    model: Optional[str] = typer.Argument(None, help="Model key from `gpu-router models`."),
+    model: Optional[str] = typer.Argument(None, help="Model key from `gpubindr models`."),
     provider: str = typer.Option("auto", "--provider", "-p", help="auto | kaggle | colab | openrouter"),
     account: Optional[str] = typer.Option(None, "--account", "-a", help="Specific Kaggle account name."),
     ctx: Optional[int] = typer.Option(None, "--ctx", "-c", help="Context length override."),
@@ -585,7 +585,7 @@ def up(
                 )
                 eff_cache_auto = cache_auto or cfg.auto_cache_kaggle
                 if not eff_cache_auto:
-                    from gpu_router.config import get_cached_dataset
+                    from gpubindr.config import get_cached_dataset
                     if not get_cached_dataset(cfg, acc.name, m_prof.key, username=q.username or acc.username):
                         console.print("  [dim]Tip: add --cache-auto (or config set auto_cache_kaggle true) to save weights to a private Kaggle Dataset.[/dim]")
                 try:
@@ -669,8 +669,8 @@ def up(
         console.print(
             "[dim]Next steps:\n"
             "  1. uv tool install kaggle\n"
-            "  2. gpu-router account add kaggle default\n"
-            "  3. gpu-router doctor[/dim]"
+            "  2. gpubindr account add kaggle default\n"
+            "  3. gpubindr doctor[/dim]"
         )
     raise typer.Exit(1)
 
@@ -777,7 +777,7 @@ def status() -> None:
                 )
             else:
                 txt.append("Remote     : tunnel unreachable (reconnecting...)\n", style="yellow")
-    console.print(Panel(txt, title="[bold]gpu-router status[/bold]", border_style="cyan"))
+    console.print(Panel(txt, title="[bold]gpubindr status[/bold]", border_style="cyan"))
 
 
 @app.command()

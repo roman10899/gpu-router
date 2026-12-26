@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
-from gpu_router.config import (
+from gpubindr.config import (
     CONFIG_PATH,
     KaggleAccount,
     RouterConfig,
@@ -29,7 +29,7 @@ from gpu_router.config import (
     update_state,
     validate_account_name,
 )
-from gpu_router.opencode import get_opencode_status, register_opencode_provider, unset_opencode_default
+from gpubindr.opencode import get_opencode_status, register_opencode_provider, unset_opencode_default
 
 
 def test_flock_concurrent_updates() -> None:
@@ -123,8 +123,8 @@ def test_jsonc_and_opencode_key_resolution() -> None:
         oc_dir.mkdir()
         (oc_dir / "opencode.jsonc").write_text(raw_jsonc, encoding="utf-8")
         with (
-            patch("gpu_router.opencode.default_opencode_config_dir", return_value=oc_dir),
-            patch("gpu_router.config.default_opencode_config_dir", return_value=oc_dir),
+            patch("gpubindr.opencode.default_opencode_config_dir", return_value=oc_dir),
+            patch("gpubindr.config.default_opencode_config_dir", return_value=oc_dir),
             patch.dict(os.environ, {"OPENROUTER_API_KEY": ""}),
         ):
             cfg = RouterConfig()
