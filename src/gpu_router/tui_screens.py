@@ -526,7 +526,12 @@ class LogsScreen(Screen):
         if st.active and st.active.provider == "kaggle":
             candidates.append(LOGS_DIR / f"kaggle-{st.active.account_name}.log")
         elif st.active and st.active.provider == "colab":
+            candidates.append(LOGS_DIR / f"colab-provision-{st.active.account_name}.log")
             candidates.append(LOGS_DIR / f"colab-tunnel-{cfg.colab_session_name}-{st.active.account_name}.log")
+        elif st.pending and st.pending.provider == "colab":
+            candidates.append(LOGS_DIR / f"colab-provision-{st.pending.account_name}.log")
+        elif st.pending and st.pending.provider == "kaggle":
+            candidates.append(LOGS_DIR / f"kaggle-{st.pending.account_name}.log")
         candidates.extend(sorted(LOGS_DIR.glob("*.log"), key=lambda x: x.stat().st_mtime, reverse=True))
         if PROXY_LOG.exists():
             candidates.append(PROXY_LOG)

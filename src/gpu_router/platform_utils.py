@@ -62,8 +62,10 @@ def resolve_doh_ipv4(hostname: str) -> str | None:
                 with _DOH_LOCK:
                     _DOH_CACHE[hostname] = (ip, now + ttl)
                 return ip
-    except Exception:
-        pass
+    except Exception as exc:
+        from gpu_router.logging_utils import get_logger
+
+        get_logger("gpu_router.platform").debug("DoH lookup failed for %s: %s", hostname, exc)
     return None
 
 
@@ -391,9 +393,10 @@ def keyring_get(service: str, account: str) -> str | None:
         val = keyring.get_password(service, account)
         if val:
             return val.strip()
-    except Exception:
-        pass
-    # Fallback to Linux secret-tool if Python keyring backend isn't active in this env
+    except Exception as exc:
+        from gpu_router.logging_utils import get_logger
+
+        get_logger("gpu_router.platform").debug("keyring_get failed for %s/%s: %s", service, account, exc)
     if IS_LINUX and shutil.which("secret-tool"):
         try:
             res = subprocess.run(
@@ -418,8 +421,10 @@ def keyring_set(service: str, account: str, value: str, label: str = "") -> bool
 
         keyring.set_password(service, account, value)
         return True
-    except Exception:
-        pass
+    except Exception as exc:
+        from gpu_router.logging_utils import get_logger
+
+        get_logger("gpu_router.platform").warning("keyring_set failed for %s/%s: %s", service, account, exc)
     if IS_LINUX and shutil.which("secret-tool"):
         try:
             res = subprocess.run(

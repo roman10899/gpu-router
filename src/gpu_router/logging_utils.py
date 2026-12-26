@@ -5,9 +5,6 @@ from __future__ import annotations
 import logging
 from logging.handlers import RotatingFileHandler
 
-from gpu_router.config import LOGS_DIR
-
-ROUTER_LOG_PATH = LOGS_DIR / "gpu-router.log"
 _CONFIGURED = False
 
 
@@ -19,9 +16,11 @@ def get_logger(name: str = "gpu_router") -> logging.Logger:
         root.setLevel(logging.DEBUG)
         root.propagate = False
         try:
+            from gpu_router.config import LOGS_DIR
+
             LOGS_DIR.mkdir(parents=True, exist_ok=True)
             handler = RotatingFileHandler(
-                ROUTER_LOG_PATH,
+                LOGS_DIR / "gpu-router.log",
                 maxBytes=1_000_000,
                 backupCount=2,
                 encoding="utf-8",

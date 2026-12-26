@@ -37,6 +37,7 @@ from gpu_router.config import (
     update_state,
     validate_account_name,
 )
+from gpu_router.logging_utils import get_logger
 from gpu_router.platform_utils import (
     file_lock,
     find_cli,
@@ -49,6 +50,8 @@ from gpu_router.platform_utils import (
     safe_chmod,
     terminate_pid,
 )
+
+log = get_logger("gpu_router.colab")
 
 COLAB_SCRIPT_PATH = Path(__file__).resolve().parent.parent / "remote" / "colab_server.sh"
 COLAB_SSH_KEY = Path.home() / ".ssh" / "id_ed25519_colab"
@@ -172,8 +175,8 @@ def _stop_tunnel_process() -> None:
     if COLAB_TUNNEL_PID_PATH.exists():
         try:
             terminate_pid(int(COLAB_TUNNEL_PID_PATH.read_text(encoding="utf-8").strip()))
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("Failed to terminate previous Colab tunnel PID: %s", exc)
         COLAB_TUNNEL_PID_PATH.unlink(missing_ok=True)
 
 
@@ -218,8 +221,8 @@ def run_colab_tunnel_loop(cfg_path: str, session: str, key_path: str) -> None:
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, **no_window_kwargs())
             current_proc["proc"] = proc
             proc.wait()
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("Colab SSH tunnel loop error: %s", exc)
         finally:
             current_proc["proc"] = None
         attempt += 1
@@ -472,14 +475,24 @@ def start_colab(
             out_lines: list[str] = []
             out_lock = threading.Lock()
             last_pct_at = [0.0]
+            LOGS_DIR.mkdir(parents=True, exist_ok=True)
+            prov_log = LOGS_DIR / f"colab-provision-{acc.name}.log"
+            prov_log.write_text("", encoding="utf-8")
+
+            def _append_prov_log(text_line: str) -> None:
+                try:
+                    with open(prov_log, "a", encoding="utf-8") as lfh:
+                        lfh.write(text_line + "\n")
+                except OSError as exc:
+                    log.debug("Failed writing Colab provision log: %s", exc)
 
             def _feed_stdin() -> None:
                 try:
                     if prov.stdin is not None:
                         prov.stdin.write(script_bytes)
                         prov.stdin.close()
-                except OSError:
-                    pass
+                except OSError as exc:
+                    log.debug("Colab stdin pipe closed early: %s", exc)
 
             def _read_stdout() -> None:
                 assert prov.stdout is not None
@@ -499,6 +512,7 @@ def start_colab(
                             if len(out_lines) > 200:
                                 del out_lines[:50]
                         if line.startswith("[colab]"):
+                            _append_prov_log(line)
                             _update_colab_pending(acc.name, phase="provisioning", message=line[:110])
                             if on_progress:
                                 on_progress(line[:110])
@@ -506,13 +520,16 @@ def start_colab(
                             now_m = time.monotonic()
                             if "100%" in line or (now_m - last_pct_at[0]) >= 3.0:
                                 last_pct_at[0] = now_m
+                                _append_prov_log(line)
                                 _update_colab_pending(acc.name, phase="provisioning", message=line[:110])
                                 if on_progress:
                                     on_progress(line[:110])
                         elif "llama" in line.lower():
+                            _append_prov_log(line)
                             _update_colab_pending(acc.name, phase="provisioning", message=line[:110])
                 tail = buf.decode("utf-8", errors="replace").strip()
                 if tail:
+                    _append_prov_log(tail)
                     with out_lock:
                         out_lines.append(tail)
 
@@ -597,8 +614,8 @@ def get_colab_remote_status(active: ActiveUpstream) -> dict | None:
         )
         if r.status_code == 200:
             return r.json()
-    except Exception:
-        pass
+    except httpx.HTTPError as exc:
+        log.debug("get_colab_remote_status failed: %s", exc)
     return None
 
 
@@ -610,8 +627,8 @@ def stop_colab(cfg: RouterConfig, account: ColabAccount | None = None, active: A
                 headers={"Authorization": f"Bearer {active.api_key}"},
                 timeout=4.0,
             )
-        except Exception:
-            pass
+        except httpx.HTTPError as exc:
+            log.debug("Colab remote shutdown POST failed (continuing with CLI stop): %s", exc)
     _stop_tunnel_process()
     if not colab_available():
         return False

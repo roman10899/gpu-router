@@ -236,8 +236,10 @@ def detect_default_kaggle_username(cfg_dir: Path) -> str:
             d = json.loads(kj.read_text(encoding="utf-8"))
             if d.get("username"):
                 return str(d["username"]).strip()
-        except Exception:
-            pass
+        except Exception as exc:
+            from gpu_router.logging_utils import get_logger
+
+            get_logger("gpu_router.config").debug("Failed reading kaggle.json: %s", exc)
     return ""
 
 
@@ -304,8 +306,10 @@ def _read_state_unlocked() -> RouterState:
     if STATE_PATH.exists():
         try:
             return RouterState.model_validate(json.loads(STATE_PATH.read_text(encoding="utf-8")))
-        except Exception:
-            pass
+        except Exception as exc:
+            from gpu_router.logging_utils import get_logger
+
+            get_logger("gpu_router.config").warning("Failed loading state.json (resetting): %s", exc)
     return RouterState()
 
 
@@ -395,6 +399,8 @@ def resolve_openrouter_api_key(cfg: RouterConfig) -> str:
                 )
                 if key and not str(key).startswith("{env:"):
                     return str(key).strip()
-            except Exception:
-                pass
+            except Exception as exc:
+                from gpu_router.logging_utils import get_logger
+
+                get_logger("gpu_router.config").debug("Failed reading OpenCode config %s: %s", p, exc)
     return ""
