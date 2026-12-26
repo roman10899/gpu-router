@@ -28,6 +28,7 @@ from gpu_router.backends.kaggle_backend import (
     fetch_all_quotas,
     get_account_username,
     get_kaggle_remote_status,
+    process_pending_cache_jobs,
     select_best_account,
     start_kaggle,
     stop_kaggle_remote,
@@ -174,7 +175,8 @@ def _print_ready(cfg: RouterConfig, upstream) -> None:
     body.append("API Key    : ", style="dim")
     body.append(f"{cfg.proxy_api_key}\n", style="white")
     body.append("Idle Stop  : ", style="dim")
-    body.append(f"{cfg.idle_minutes} min auto-shutdown", style="yellow")
+    idle_lbl = f"{cfg.idle_minutes} min auto-shutdown" if cfg.idle_minutes > 0 else "disabled (manual stop only)"
+    body.append(idle_lbl, style="yellow")
     if upstream.kernel_id:
         body.append(f"\nKernel     : ", style="dim")
         body.append(f"https://www.kaggle.com/code/{upstream.kernel_id}")
@@ -322,6 +324,7 @@ def up(
     account: Optional[str] = typer.Option(None, "--account", "-a", help="Specific Kaggle account name."),
     ctx: Optional[int] = typer.Option(None, "--ctx", "-c", help="Context length override."),
     set_opencode: bool = typer.Option(False, "--opencode", help="Register gpu-router in OpenCode and set default."),
+    cache_auto: bool = typer.Option(False, "--cache-auto", help="Save downloaded weights to a private Kaggle Dataset in the background for 0s future downloads."),
 ) -> None:
     """Start the local proxy and launch the best available backend (auto-failover across Kaggle accounts)."""
     cfg = load_config()
@@ -364,11 +367,16 @@ def up(
                     f"[cyan]▸ Selected Kaggle account [bold]{acc.name}[/bold] ({q.username or '?'}, "
                     f"[green]{q.remaining_hours:.2f}h[/green] left) · model [bold]{m_prof.key}[/bold][/cyan]"
                 )
+                eff_cache_auto = cache_auto or cfg.auto_cache_kaggle
+                if not eff_cache_auto:
+                    from gpu_router.config import get_cached_dataset
+                    if not get_cached_dataset(cfg, acc.name, m_prof.key, username=q.username or acc.username):
+                        console.print("  [dim]Tip: add --cache-auto (or config set auto_cache_kaggle true) to save weights to a private Kaggle Dataset.[/dim]")
                 try:
                     def _prog(msg: str) -> None:
                         console.print(f"  [dim]{msg}[/dim]")
 
-                    upstream = start_kaggle(cfg, acc, m_prof, ctx=ctx, on_progress=_prog)
+                    upstream = start_kaggle(cfg, acc, m_prof, ctx=ctx, on_progress=_prog, cache_auto=eff_cache_auto)
                     _activate_upstream(upstream)
                     _print_ready(cfg, upstream)
                     return
@@ -766,6 +774,8 @@ def config_set(key: str = typer.Argument(...), value: str = typer.Argument(...))
             get_model(str(parsed))
         if key == "proxy_port" and not (1 <= int(parsed) <= 65535):
             raise ValueError("proxy_port must be between 1 and 65535")
+        if key == "idle_minutes" and int(parsed) < 0:
+            raise ValueError("idle_minutes must be >= 0 (0 disables auto-shutdown)")
 
         data[key] = parsed
         new_cfg = RouterConfig.model_validate(data)
@@ -867,6 +877,18 @@ def cache_remove(
         console.print(f"[yellow]Multiple accounts have a cache for '{model_key}' ({accs}). Specify --account <name>.[/yellow]")
         raise typer.Exit(1)
     console.print(f"[yellow]No cache linked for '{model_key}'.[/yellow]")
+
+
+@cache_app.command("sync")
+def cache_sync() -> None:
+    """Finalize any completed background auto-cache Kaggle Dataset uploads."""
+    cfg = load_config()
+    refs = process_pending_cache_jobs(cfg)
+    if refs:
+        for ref in refs:
+            console.print(f"[green]✓ Finalized & linked private dataset: {ref}[/green]")
+    else:
+        console.print("[dim]No completed pending auto-cache jobs ready to finalize.[/dim]")
 
 
 @cache_app.command("prepare")

@@ -28,6 +28,7 @@ from gpu_router.backends.kaggle_backend import (
     StartCancelled,
     ensure_kaggle_log_stream,
     fetch_account_quota,
+    process_pending_cache_jobs,
     select_best_account,
     start_kaggle,
     stop_kaggle_remote,
@@ -236,6 +237,11 @@ def _start_background_watchers(cfg_ref: dict[str, RouterConfig], stop_evt: threa
 
                 update_state(_swap)
                 print(f"[proxy] Synced rotated Kaggle URL -> {updated.url}", flush=True)
+            # Finalize any completed background auto-cache dataset uploads
+            try:
+                process_pending_cache_jobs(cfg)
+            except Exception:
+                pass
 
     def _quota_rotation_watcher() -> None:
         while True:

@@ -27,7 +27,7 @@ OpenCode / any OpenAI client
                │
                ├── [1] Kaggle 2×T4 Pool   (isolated KAGGLE_CONFIG_DIR per account)
                │         └─ llama-server CUDA 12.8 + Cloudflare Quick Tunnel
-               │         └─ /__control/shutdown + 20m idle auto-stop
+               │         └─ /__control/shutdown + 2h idle auto-stop
                │
                ├── [2] Colab Free 1×T4    (OS keyring encrypted slots per account)
                │         └─ auto-reconnecting Python SSH tunnel + idle auto-stop
@@ -46,7 +46,7 @@ OpenCode / any OpenAI client
 - **Multi-account Google Colab Free pooling** — isolated session files and encrypted per-account OAuth slots in your OS keyring (SecretService/KWallet on Linux, Keychain on macOS, Credential Locker on Windows).
 - **One-click OpenCode patching** — sets or restores `gpu-router/uncensored` directly from the TUI (or `gpu-router opencode init`) while preserving your existing providers (e.g. OpenRouter).
 - **Instant remote shutdown from CLI** — `gpu-router down` calls a Bearer-protected `POST /__control/shutdown` endpoint so Kaggle kernels stop cleanly in ~1s without opening a browser.
-- **Idle auto-shutdown** — both Kaggle and Colab remote wrappers self-terminate after `idle_minutes` (default `20m`).
+- **Idle auto-shutdown** — both Kaggle and Colab remote wrappers self-terminate after `idle_minutes` (default `120m` / `2h`, configurable in TUI **Settings** or `gpu-router config set idle_minutes N`; set `0` to disable).
 - **Live `cloudflared` URL rotation** — keeps a detached `kaggle kernels logs -f` stream alive and hot-swaps the tunnel URL automatically if it drops.
 - **Private Kaggle Dataset caching** — mount GGUF weights from `/kaggle/input/` with `0s` download time using `gpu-router cache link <model> <owner/slug> --account <name>` (scoped per account so private datasets never leak across accounts).
 - **Startup quality checks** — non-fatal text speed (`predicted_per_second`) and OpenAI JSON tool-call smoke tests.

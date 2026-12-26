@@ -65,7 +65,24 @@ from gpu_router.opencode import (
     unset_opencode_default,
 )
 from gpu_router.platform_utils import find_cli, safe_chmod
-from gpu_router.proxy import PROXY_LOG, cancel_rotation, ensure_proxy_running, is_proxy_running, reset_rotation_cancel
+from gpu_router.proxy import (
+    PROXY_LOG,
+    cancel_rotation,
+    ensure_proxy_running,
+    is_proxy_running,
+    reload_proxy_config,
+    reset_rotation_cancel,
+)
+
+IDLE_PRESETS = [15, 30, 60, 120, 240, 0]
+
+
+def _fmt_idle(minutes: int) -> str:
+    if minutes <= 0:
+        return "off (manual)"
+    if minutes >= 60 and minutes % 60 == 0:
+        return f"{minutes // 60}h ({minutes}m)"
+    return f"{minutes}m"
 
 STRATEGIES = ["most_remaining", "soonest_refresh", "priority"]
 STRATEGY_LABELS = {
@@ -302,11 +319,13 @@ class AccountsScreen(Screen):
         cfg = load_config()
         kq = fetch_all_quotas(cfg)
         cq = fetch_all_colab_quotas(cfg)
-        self.call_from_thread(self._apply_data, kq, cq)
+        self.app.call_from_thread(self._apply_data, kq, cq)
 
     def _apply_data(self, kq, cq) -> None:
         self._k_quotas = kq
         self._c_quotas = cq
+        if not self.is_mounted:
+            return
         self._paint()
 
     def action_delete_highlighted(self) -> None:
@@ -408,6 +427,64 @@ class LogsScreen(Screen):
             lv.write_line(ln)
 
 
+class SettingsScreen(Screen):
+    BINDINGS = [Binding("escape", "app.pop_screen", "back")]
+
+    def compose(self) -> ComposeResult:
+        with Middle():
+            with Center():
+                with Vertical(classes="box wide"):
+                    yield Static("Settings", classes="heading")
+                    yield Static("Changes apply immediately and reload the local proxy", classes="sub")
+                    yield OptionList(id="set-list")
+                    yield Static("↑↓ select   enter cycle / toggle   esc back", classes="hints")
+
+    def on_mount(self) -> None:
+        self._populate()
+        self.query_one("#set-list", OptionList).focus()
+
+    def _populate(self) -> None:
+        cfg = load_config()
+        ol = self.query_one("#set-list", OptionList)
+        prev = ol.highlighted or 0
+        ol.clear_options()
+        ol.add_option(Option(f"◷  Idle auto-stop      {_fmt_idle(cfg.idle_minutes)}", id="idle"))
+        ol.add_option(Option(f"▤  Auto-cache Kaggle   {'on' if cfg.auto_cache_kaggle else 'off'}", id="auto_cache"))
+        ol.add_option(Option(f"↻  Auto-rotate quota   {'on' if cfg.auto_rotate_quota else 'off'}", id="auto_rotate"))
+        ol.add_option(Option(f"◈  Require proxy auth  {'on' if cfg.require_proxy_auth else 'off'}", id="proxy_auth"))
+        ol.highlighted = min(prev, ol.option_count - 1)
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        oid = str(event.option.id)
+        if oid == "idle":
+            def _cycle(c) -> None:
+                cur = c.idle_minutes
+                try:
+                    idx = IDLE_PRESETS.index(cur)
+                    c.idle_minutes = IDLE_PRESETS[(idx + 1) % len(IDLE_PRESETS)]
+                except ValueError:
+                    c.idle_minutes = 120
+            updated = update_config(_cycle)
+            reload_proxy_config(updated)
+            self._populate()
+            self.app.toast(f"idle stop → {_fmt_idle(updated.idle_minutes)}")  # type: ignore[attr-defined]
+        elif oid == "auto_cache":
+            updated = update_config(lambda c: setattr(c, "auto_cache_kaggle", not c.auto_cache_kaggle))
+            reload_proxy_config(updated)
+            self._populate()
+            self.app.toast(f"auto-cache → {'on' if updated.auto_cache_kaggle else 'off'}")  # type: ignore[attr-defined]
+        elif oid == "auto_rotate":
+            updated = update_config(lambda c: setattr(c, "auto_rotate_quota", not c.auto_rotate_quota))
+            reload_proxy_config(updated)
+            self._populate()
+            self.app.toast(f"auto-rotate → {'on' if updated.auto_rotate_quota else 'off'}")  # type: ignore[attr-defined]
+        elif oid == "proxy_auth":
+            updated = update_config(lambda c: setattr(c, "require_proxy_auth", not c.require_proxy_auth))
+            reload_proxy_config(updated)
+            self._populate()
+            self.app.toast(f"proxy auth → {'on' if updated.require_proxy_auth else 'off'}")  # type: ignore[attr-defined]
+
+
 class HelpScreen(Screen):
     BINDINGS = [Binding("escape", "app.pop_screen", "back"), Binding("q", "app.pop_screen", "back")]
 
@@ -425,7 +502,7 @@ class HelpScreen(Screen):
         body.append("  1. Kaggle 2×T4 (pooled accounts, auto-rotation)\n", style="#a3a3a3")
         body.append("  2. Colab Free 1×T4 (pooled accounts in OS keyring)\n", style="#a3a3a3")
         body.append("  3. OpenRouter :free (while GPU is off/warming)\n", style="#a3a3a3")
-        body.append("  Idle auto-stop after 20 min (on the VM itself).\n\n", style="#737373")
+        body.append("  Idle auto-stop default: 2h (configurable in Settings).\n\n", style="#737373")
 
         body.append("Key CLI Commands\n", style="bold #fab283")
         body.append("  gpu-router up [model]          start GPU\n", style="#d4d4d4")
@@ -642,6 +719,7 @@ class GpuRouterApp(App):
             menu.add_option(Option("■  Stop           GPU", id="stop"))
         menu.add_option(Option("◈  Model          choose default", id="models"))
         menu.add_option(Option("◎  Accounts       kaggle · colab · strategy", id="accounts"))
+        menu.add_option(Option(f"⚙  Settings       idle {_fmt_idle(cfg.idle_minutes)} · cache", id="settings"))
         if oc["is_default"]:
             menu.add_option(Option("✓  OpenCode       restore default model", id="oc_toggle"))
         else:
@@ -663,6 +741,8 @@ class GpuRouterApp(App):
             self.push_screen(ModelsScreen())
         elif oid == "accounts":
             self.push_screen(AccountsScreen())
+        elif oid == "settings":
+            self.push_screen(SettingsScreen())
         elif oid == "oc_toggle":
             cfg = load_config()
             oc = get_opencode_status(cfg)

@@ -18,14 +18,18 @@ import httpx
 from gpu_router.backends import QuotaInfo
 from gpu_router.catalog import ModelProfile
 from gpu_router.config import (
+    CACHE_JOBS_LOCK_PATH,
+    CACHE_JOBS_PATH,
     ActiveUpstream,
     KaggleAccount,
     RouterConfig,
     LOGS_DIR,
+    _atomic_write_json,
+    cache_key_for,
     get_cached_dataset,
     update_config,
 )
-from gpu_router.platform_utils import find_cli, is_pid_alive, rewrite_url_with_doh, spawn_detached_kwargs, terminate_pid
+from gpu_router.platform_utils import file_lock, find_cli, is_pid_alive, rewrite_url_with_doh, spawn_detached_kwargs, terminate_pid
 
 REMOTE_SCRIPT_PATH = Path(__file__).resolve().parent.parent / "remote" / "kaggle_server.py"
 
@@ -120,8 +124,52 @@ def parse_kaggle_quota_output(stdout: str, account_name: str, username: str = ""
     )
 
 
+def ensure_fresh_kaggle_token(account: KaggleAccount, min_ttl_seconds: int = 1800) -> bool:
+    """Proactively refresh Kaggle CLI OAuth access_token before expiry.
+
+    Works around an upstream kagglesdk bug where `access_token_has_expired()` checks
+    `now - 30m` instead of `now + 30m`, causing a 30-minute auth dead zone every 12h.
+    """
+    cfg_dir = Path(account.config_dir).expanduser()
+    creds_path = cfg_dir / "credentials.json"
+    if not creds_path.exists():
+        return False
+    try:
+        from datetime import datetime, timezone
+
+        data = json.loads(creds_path.read_text(encoding="utf-8"))
+        exp_raw = data.get("access_token_expiration")
+        if not data.get("refresh_token") or not exp_raw:
+            return False
+        exp = datetime.fromisoformat(str(exp_raw).replace("Z", "+00:00"))
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        remaining = (exp - datetime.now(timezone.utc)).total_seconds()
+        if remaining > min_ttl_seconds:
+            return False
+        script = (
+            "from kagglesdk.kaggle_client import KaggleClient\n"
+            "from kagglesdk.kaggle_creds import KaggleCredentials\n"
+            "with KaggleClient() as client:\n"
+            "    creds = KaggleCredentials.load(client)\n"
+            "    if creds is not None:\n"
+            "        creds.refresh_access_token()\n"
+        )
+        res = subprocess.run(
+            [_kaggle_python(), "-c", script],
+            env=_account_env(account),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
 def fetch_account_quota(account: KaggleAccount) -> QuotaInfo:
     try:
+        ensure_fresh_kaggle_token(account)
         username = get_account_username(account)
         res = subprocess.run(
             [_kaggle_bin(), "quota", "--format", "json"],
@@ -272,6 +320,283 @@ def ensure_kaggle_log_stream(account: KaggleAccount, kernel_id: str) -> Path:
     return log_file
 
 
+def _kaggle_python() -> str:
+    """Locate the Python interpreter belonging to the installed `kaggle` CLI tool."""
+    kbin = Path(_kaggle_bin())
+    if kbin.exists():
+        # Windows/venv sibling python
+        for cand in (kbin.parent / "python.exe", kbin.parent / "python"):
+            if cand.exists():
+                return str(cand)
+        # POSIX shebang (e.g., uv tool wrapper script)
+        try:
+            first = kbin.read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+            if first.startswith("#!"):
+                interp = first[2:].strip().split()[0]
+                if Path(interp).exists():
+                    return interp
+        except Exception:
+            pass
+    import sys
+    return sys.executable
+
+
+def fetch_hf_file_sizes(repo: str, filenames: list[str]) -> dict[str, int]:
+    """Fetch exact byte lengths for model files from the HuggingFace API."""
+    url = f"https://huggingface.co/api/models/{repo}?blobs=true"
+    r = httpx.get(url, headers={"User-Agent": "gpu-router"}, timeout=20.0, follow_redirects=True)
+    r.raise_for_status()
+    sizes: dict[str, int] = {}
+    want = set(filenames)
+    for sib in r.json().get("siblings") or []:
+        fn = sib.get("rfilename", "")
+        if fn in want:
+            sz = int(sib.get("size") or 0)
+            if sz > 0:
+                sizes[fn] = sz
+    missing = [fn for fn in filenames if fn not in sizes]
+    if missing:
+        raise RuntimeError(f"Could not determine HuggingFace file sizes for: {', '.join(missing)}")
+    return sizes
+
+
+def reserve_dataset_blob_uploads(
+    account: KaggleAccount,
+    model: ModelProfile,
+) -> dict[str, dict[str, object]]:
+    """Reserve pre-signed GCS resumable upload slots locally via kagglesdk.
+
+    Only write-only single-file `create_url`s are passed to the private Kaggle kernel;
+    Kaggle OAuth credentials and blob `token`s never leave the local machine.
+    """
+    filenames = [model.filename, *model.extra_files]
+    sizes = fetch_hf_file_sizes(model.repo, filenames)
+    script = (
+        "import json, sys, time\n"
+        "from kaggle.api.kaggle_api_extended import KaggleApi\n"
+        "from kagglesdk.blobs.types.blob_api_service import ApiStartBlobUploadRequest, ApiBlobType\n"
+        "sizes = json.loads(sys.argv[1])\n"
+        "api = KaggleApi(); api.authenticate()\n"
+        "out = {}\n"
+        "now = int(time.time())\n"
+        "with api.build_kaggle_client() as client:\n"
+        "    for fn, sz in sizes.items():\n"
+        "        req = ApiStartBlobUploadRequest()\n"
+        "        req.type = ApiBlobType.DATASET\n"
+        "        req.name = fn\n"
+        "        req.content_length = int(sz)\n"
+        "        req.last_modified_epoch_seconds = now\n"
+        "        resp = client.blobs.blob_api_client.start_blob_upload(req)\n"
+        "        out[fn] = {'create_url': resp.create_url, 'token': resp.token, 'size': int(sz)}\n"
+        "print(json.dumps(out))\n"
+    )
+    res = subprocess.run(
+        [_kaggle_python(), "-c", script, json.dumps(sizes)],
+        env=_account_env(account),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"Failed to reserve Kaggle Dataset uploads:\n{res.stderr or res.stdout}")
+    return json.loads(res.stdout.strip().splitlines()[-1])
+
+
+def finalize_dataset_upload(
+    account: KaggleAccount,
+    username: str,
+    slug: str,
+    title: str,
+    tokens: list[str],
+    subtitle: str = "Cached GGUF weights for gpu-router",
+) -> str:
+    """Create a private Kaggle Dataset (or new version if slug exists) from uploaded blob tokens."""
+    payload = {
+        "owner_slug": username,
+        "slug": slug,
+        "title": title,
+        "subtitle": subtitle[:80],
+        "tokens": tokens,
+    }
+    script = (
+        "import json, sys\n"
+        "from kaggle.api.kaggle_api_extended import KaggleApi\n"
+        "from kagglesdk.datasets.types.dataset_api_service import (\n"
+        "    ApiCreateDatasetRequest, ApiCreateDatasetVersionRequest,\n"
+        "    ApiCreateDatasetVersionRequestBody, ApiDatasetNewFile,\n"
+        ")\n"
+        "p = json.loads(sys.argv[1])\n"
+        "api = KaggleApi(); api.authenticate()\n"
+        "files = []\n"
+        "for tok in p['tokens']:\n"
+        "    f = ApiDatasetNewFile(); f.token = tok; files.append(f)\n"
+        "with api.build_kaggle_client() as client:\n"
+        "    req = ApiCreateDatasetRequest()\n"
+        "    req.owner_slug = p['owner_slug']\n"
+        "    req.slug = p['slug']\n"
+        "    req.title = p['title']\n"
+        "    req.subtitle = p['subtitle']\n"
+        "    req.license_name = 'other'\n"
+        "    req.is_private = True\n"
+        "    req.files = files\n"
+        "    resp = client.datasets.dataset_api_client.create_dataset(req)\n"
+        "    err = getattr(resp, 'error', '') or ''\n"
+        "    if err and 'already in use' in err.lower():\n"
+        "        vreq = ApiCreateDatasetVersionRequest()\n"
+        "        vreq.owner_slug = p['owner_slug']\n"
+        "        vreq.dataset_slug = p['slug']\n"
+        "        body = ApiCreateDatasetVersionRequestBody()\n"
+        "        body.version_notes = 'Updated by gpu-router auto-cache'\n"
+        "        body.files = files\n"
+        "        vreq.body = body\n"
+        "        vresp = client.datasets.dataset_api_client.create_dataset_version(vreq)\n"
+        "        verr = getattr(vresp, 'error', '') or ''\n"
+        "        if verr:\n"
+        "            raise RuntimeError(verr)\n"
+        "        print(json.dumps({'ok': True, 'ref': p['owner_slug'] + '/' + p['slug'], 'mode': 'version'}))\n"
+        "    elif err:\n"
+        "        raise RuntimeError(err)\n"
+        "    else:\n"
+        "        print(json.dumps({'ok': True, 'ref': p['owner_slug'] + '/' + p['slug'], 'mode': 'create'}))\n"
+    )
+    res = subprocess.run(
+        [_kaggle_python(), "-c", script, json.dumps(payload)],
+        env=_account_env(account),
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"Failed to finalize Kaggle Dataset:\n{res.stderr or res.stdout}")
+    out = json.loads(res.stdout.strip().splitlines()[-1])
+    return str(out["ref"])
+
+
+def _load_cache_jobs_unlocked() -> list[dict]:
+    if CACHE_JOBS_PATH.exists():
+        try:
+            return json.loads(CACHE_JOBS_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return []
+
+
+def save_pending_cache_job(
+    account_name: str,
+    username: str,
+    model_key: str,
+    slug: str,
+    reserved: dict[str, dict[str, object]],
+) -> None:
+    """Persist pending blob tokens strictly locally (0600) so proxy/CLI can finalize when uploads finish."""
+    CACHE_JOBS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock(CACHE_JOBS_LOCK_PATH):
+        jobs = [
+            j for j in _load_cache_jobs_unlocked()
+            if not (j.get("account_name") == account_name and j.get("model_key") == model_key)
+        ]
+        jobs.append(
+            {
+                "account_name": account_name,
+                "username": username,
+                "model_key": model_key,
+                "slug": slug,
+                "title": slug,
+                "created_at": time.time(),
+                "files": {fn: {"token": str(info["token"]), "uploaded": False, "failed": False} for fn, info in reserved.items()},
+            }
+        )
+        _atomic_write_json(CACHE_JOBS_PATH, jobs)
+
+
+def parse_cache_upload_events(log_path: Path) -> dict[str, dict]:
+    """Parse all GPU_ROUTER_CACHE_UPLOADED events from a kernel log."""
+    if not log_path.exists():
+        return {}
+    events: dict[str, dict] = {}
+    try:
+        txt = log_path.read_text(encoding="utf-8", errors="replace")
+        for raw in re.findall(
+            r"=== GPU_ROUTER_CACHE_UPLOADED ===\s*(\{.*?\})\s*=== END_GPU_ROUTER_CACHE_UPLOADED ===",
+            txt,
+            re.S,
+        ):
+            ev = json.loads(raw)
+            fn = str(ev.get("file", ""))
+            if fn:
+                events[fn] = ev
+    except Exception:
+        pass
+    return events
+
+
+def process_pending_cache_jobs(cfg: RouterConfig | None = None) -> list[str]:
+    """Check kernel logs for completed GCS uploads, finalize private datasets, and link them in config."""
+    from gpu_router.config import find_kaggle_account, load_config
+
+    cur_cfg = cfg or load_config()
+    if not CACHE_JOBS_PATH.exists():
+        return []
+    finalized: list[str] = []
+    with file_lock(CACHE_JOBS_LOCK_PATH):
+        jobs = _load_cache_jobs_unlocked()
+        if not jobs:
+            return []
+        remaining: list[dict] = []
+        changed = False
+        for job in jobs:
+            acc_name = str(job.get("account_name", ""))
+            model_key = str(job.get("model_key", ""))
+            username = str(job.get("username", ""))
+            slug = str(job.get("slug", ""))
+            files = job.get("files") or {}
+            log_file = LOGS_DIR / f"kaggle-{acc_name}.log"
+            events = parse_cache_upload_events(log_file)
+            any_failed = False
+            for fn, finfo in files.items():
+                ev = events.get(fn)
+                if ev:
+                    if ev.get("ok"):
+                        if not finfo.get("uploaded"):
+                            finfo["uploaded"] = True
+                            changed = True
+                    else:
+                        finfo["failed"] = True
+                        finfo["error"] = str(ev.get("error", ""))
+                        any_failed = True
+                        changed = True
+            if any_failed:
+                # Drop failed job so it doesn't loop forever; user can retry with --cache-auto
+                print(f"[cache-auto] Aborting job {acc_name}:{model_key} due to upload error.", flush=True)
+                changed = True
+                continue
+            if files and all(f.get("uploaded") for f in files.values()):
+                acc = find_kaggle_account(cur_cfg, acc_name)
+                if not acc:
+                    changed = True
+                    continue
+                tokens = [str(f["token"]) for f in files.values()]
+                try:
+                    ref = finalize_dataset_upload(acc, username, slug, str(job.get("title", slug)), tokens)
+                    update_config(
+                        lambda latest, _ck=cache_key_for(acc_name, model_key), _ref=ref: latest.kaggle_dataset_cache.__setitem__(_ck, _ref)
+                    )
+                    print(f"[cache-auto] Finalized & linked [{acc_name}] {model_key} -> {ref} (private)", flush=True)
+                    finalized.append(ref)
+                    changed = True
+                    continue
+                except Exception as exc:
+                    print(f"[cache-auto] Finalize retry pending for {acc_name}:{model_key}: {exc}", flush=True)
+            # Expire abandoned jobs older than 6 hours
+            if time.time() - float(job.get("created_at", 0)) > 6 * 3600:
+                changed = True
+                continue
+            remaining.append(job)
+        if changed:
+            _atomic_write_json(CACHE_JOBS_PATH, remaining)
+    return finalized
+
+
 def stage_kernel_dir(
     dst_dir: Path,
     username: str,
@@ -282,6 +607,7 @@ def stage_kernel_dir(
     idle_minutes: int,
     max_hours: float,
     dataset_sources: list[str] | None = None,
+    cache_upload_urls: dict[str, str] | None = None,
 ) -> str:
     kernel_id = f"{username}/{slug}"
     meta = {
@@ -315,6 +641,7 @@ def stage_kernel_dir(
         "idle_minutes": idle_minutes,
         "max_hours": max_hours,
         "account_name": account_name,
+        "cache_upload_urls": dict(cache_upload_urls or {}),
     }
     script_src = REMOTE_SCRIPT_PATH.read_text(encoding="utf-8")
     cfg_block = f'CFG_JSON = """\n{json.dumps(remote_cfg, indent=2)}\n"""'
@@ -333,11 +660,15 @@ def start_kaggle(
     account: KaggleAccount,
     model: ModelProfile,
     ctx: int | None = None,
-    timeout_s: int = 900,
+    timeout_s: int | None = None,
     on_progress: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
+    cache_auto: bool = False,
 ) -> ActiveUpstream:
     ctx_val = ctx or model.default_ctx
+    total_gb = model.vram_gb + model.ram_table_gb
+    eff_timeout = timeout_s if timeout_s is not None else (1200 if total_gb > 20.0 else 900)
+    ensure_fresh_kaggle_token(account)
     username = get_account_username(account)
     if not username:
         raise RuntimeError(f"Could not determine username for Kaggle account '{account.name}'")
@@ -349,6 +680,21 @@ def start_kaggle(
     cached_ds = get_cached_dataset(cfg, account.name, model.key, username=username)
     if cached_ds:
         dataset_sources.append(cached_ds)
+
+    cache_upload_urls: dict[str, str] = {}
+    if cache_auto and not cached_ds:
+        ds_slug = f"gguf-{model.key}"
+        if on_progress:
+            on_progress(f"Reserving private Kaggle Dataset upload slots ({username}/{ds_slug})...")
+        try:
+            reserved = reserve_dataset_blob_uploads(account, model)
+            cache_upload_urls = {fn: str(info["create_url"]) for fn, info in reserved.items()}
+            save_pending_cache_job(account.name, username, model.key, ds_slug, reserved)
+            if on_progress:
+                on_progress(f"Auto-cache armed for {len(reserved)} file(s) -> {username}/{ds_slug} (private)")
+        except Exception as exc:
+            if on_progress:
+                on_progress(f"Auto-cache reservation skipped ({exc}); continuing normal launch...")
 
     with tempfile.TemporaryDirectory(prefix="gpu-router-kaggle-") as tmp:
         stage = Path(tmp)
@@ -362,6 +708,7 @@ def start_kaggle(
             idle_minutes=cfg.idle_minutes,
             max_hours=cfg.max_session_hours,
             dataset_sources=dataset_sources,
+            cache_upload_urls=cache_upload_urls,
         )
         if on_progress:
             ds_note = f", cache={cached_ds}" if cached_ds else ""
@@ -385,13 +732,14 @@ def start_kaggle(
     stop_kaggle_log_stream(account.name)
     log_file = LOGS_DIR / f"kaggle-{account.name}.log"
     log_file.write_text("", encoding="utf-8")
-    ensure_kaggle_log_stream(account, kernel_id)
 
     t0 = time.time()
     last_line = ""
+    last_status = ""
+    stream_started = False
     keep_stream = False
     try:
-        while time.time() - t0 < timeout_s:
+        while time.time() - t0 < eff_timeout:
             if cancel_event and cancel_event.is_set():
                 ready_payload = parse_latest_ready_from_log(log_file)
                 if ready_payload and ready_payload.get("url") and ready_payload.get("api_key"):
@@ -414,7 +762,56 @@ def start_kaggle(
                     f"(remote idle auto-stop remains active; cancel manually at https://www.kaggle.com/code/{kernel_id})."
                 )
 
+            if not stream_started:
+                ensure_fresh_kaggle_token(account)
+                st = subprocess.run(
+                    [_kaggle_bin(), "kernels", "status", kernel_id],
+                    env=_account_env(account),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                ).stdout.strip()
+                st_up = st.upper()
+                if "QUEUED" in st_up:
+                    msg = "Waiting in Kaggle GPU queue (QUEUED)..."
+                    if msg != last_status:
+                        last_status = msg
+                        if on_progress:
+                            on_progress(msg)
+                    if cancel_event:
+                        cancel_event.wait(8)
+                    else:
+                        time.sleep(8)
+                    continue
+                if any(k in st_up for k in ("ERROR", "CANCEL", "COMPLETE")):
+                    tail = "\n".join(read_log_tail(log_file, max_bytes=32768).splitlines()[-30:])
+                    raise RuntimeError(f"Kaggle kernel ended ({st}):\n{tail}")
+                if "RUNNING" in st_up:
+                    ensure_kaggle_log_stream(account, kernel_id)
+                    stream_started = True
+                    if on_progress:
+                        on_progress("Kernel RUNNING — attaching live log stream...")
+
             txt = read_log_tail(log_file, max_bytes=131072)
+            # Ignore transient 400 from logs/stream when kernel just left QUEUED
+            if stream_started and "400 Client Error: Bad Request" in txt and "GPU_ROUTER_READY" not in txt:
+                st_chk = subprocess.run(
+                    [_kaggle_bin(), "kernels", "status", kernel_id],
+                    env=_account_env(account),
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                ).stdout.strip()
+                if "QUEUED" in st_chk.upper():
+                    stop_kaggle_log_stream(account.name)
+                    log_file.write_text("", encoding="utf-8")
+                    stream_started = False
+                    if cancel_event:
+                        cancel_event.wait(8)
+                    else:
+                        time.sleep(8)
+                    continue
+
             m = re.search(r"=== GPU_ROUTER_READY ===\s*(\{.*?\})\s*=== END_GPU_ROUTER_READY ===", txt, re.S)
             if m:
                 payload = json.loads(m.group(1))
@@ -443,30 +840,32 @@ def start_kaggle(
                 tail = "\n".join(txt.splitlines()[-30:])
                 raise RuntimeError(f"Kaggle kernel crashed before ready:\n{tail}")
 
-            pf = _stream_pid_file(account.name)
-            alive = False
-            if pf.exists():
-                try:
-                    alive = is_pid_alive(int(pf.read_text(encoding="utf-8").strip()))
-                except Exception:
-                    alive = False
+            if stream_started:
+                pf = _stream_pid_file(account.name)
+                alive = False
+                if pf.exists():
+                    try:
+                        alive = is_pid_alive(int(pf.read_text(encoding="utf-8").strip()))
+                    except Exception:
+                        alive = False
+                    if not alive:
+                        pf.unlink(missing_ok=True)
                 if not alive:
-                    pf.unlink(missing_ok=True)
-            if not alive:
-                st = subprocess.run(
-                    [_kaggle_bin(), "kernels", "status", kernel_id],
-                    env=_account_env(account),
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                ).stdout.strip()
-                if any(k in st.upper() for k in ("ERROR", "CANCEL", "COMPLETE")):
-                    tail = "\n".join(txt.splitlines()[-30:])
-                    raise RuntimeError(f"Kaggle kernel ended ({st}):\n{tail}")
-                ensure_kaggle_log_stream(account, kernel_id)
+                    ensure_fresh_kaggle_token(account)
+                    st = subprocess.run(
+                        [_kaggle_bin(), "kernels", "status", kernel_id],
+                        env=_account_env(account),
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    ).stdout.strip()
+                    if any(k in st.upper() for k in ("ERROR", "CANCEL", "COMPLETE")):
+                        tail = "\n".join(txt.splitlines()[-30:])
+                        raise RuntimeError(f"Kaggle kernel ended ({st}):\n{tail}")
+                    ensure_kaggle_log_stream(account, kernel_id)
 
             lines = [ln.strip() for ln in txt.replace("\r", "\n").splitlines() if ln.strip()]
-            if lines and lines[-1] != last_line:
+            if lines and lines[-1] != last_line and "400 Client Error: Bad Request" not in lines[-1]:
                 last_line = lines[-1]
                 if on_progress:
                     on_progress(last_line[:110])
@@ -476,7 +875,7 @@ def start_kaggle(
                 time.sleep(3)
 
         tail = "\n".join(read_log_tail(log_file, max_bytes=32768).splitlines()[-30:])
-        raise TimeoutError(f"Kaggle kernel {kernel_id} timed out after {timeout_s}s:\n{tail}")
+        raise TimeoutError(f"Kaggle kernel {kernel_id} timed out after {eff_timeout}s:\n{tail}")
     finally:
         if not keep_stream:
             stop_kaggle_log_stream(account.name)

@@ -44,7 +44,7 @@ CFG_JSON = """
   "vram_gb": 17.28,
   "ram_table_gb": 0.0,
   "ctx": 32768,
-  "idle_minutes": 20,
+  "idle_minutes": 120,
   "max_hours": 11.5,
   "account_name": "default"
 }
@@ -76,6 +76,7 @@ _RUNTIME = {
     "shutdown_reason": "",
     "smoke_tps": 0.0,
     "tool_call_ok": False,
+    "cache_upload_status": {},
 }
 
 
@@ -238,6 +239,92 @@ def _find_in_kaggle_input(filename: str) -> Path | None:
     return None
 
 
+def _emit_cache_event(filename: str, ok: bool, error: str = "", elapsed_s: float = 0.0) -> None:
+    payload = {"file": filename, "ok": ok, "error": error[:300], "elapsed_s": round(elapsed_s, 1)}
+    print("", flush=True)
+    print("=== GPU_ROUTER_CACHE_UPLOADED ===", flush=True)
+    print(json.dumps(payload), flush=True)
+    print("=== END_GPU_ROUTER_CACHE_UPLOADED ===", flush=True)
+
+
+def _upload_one_to_presigned_url(file_path: Path, upload_url: str) -> None:
+    fn = file_path.name
+    size = file_path.stat().st_size
+    if size <= 0:
+        raise RuntimeError(f"Empty file: {fn}")
+    log(f"[cache-upload] Starting background upload of {fn} ({size / (1024**3):.2f} GiB) -> private Kaggle Dataset...")
+    with _STATE_LOCK:
+        _RUNTIME["cache_upload_status"][fn] = "uploading"
+    t0 = time.time()
+    # Pass URL via curl stdin config (-K -) so pre-signed query params never appear in argv/ps
+    escaped_url = upload_url.replace("\\", "\\\\").replace('"', '\\"')
+    curl_cfg = f'url = "{escaped_url}"\n'
+    res = subprocess.run(
+        [
+            "curl", "-fSLsS", "--retry", "3", "--retry-delay", "5", "--max-time", "3600",
+            "-X", "PUT",
+            "-H", f"Content-Length: {size}",
+            "-T", str(file_path),
+            "-K", "-",
+        ],
+        input=curl_cfg,
+        text=True,
+        capture_output=True,
+    )
+    dt = max(time.time() - t0, 0.1)
+    if res.returncode != 0:
+        # Never print raw URL; log only curl exit code and sanitized stderr tail
+        err = re.sub(r"https?://\S+", "<redacted-url>", (res.stderr or "").strip())[-200:]
+        with _STATE_LOCK:
+            _RUNTIME["cache_upload_status"][fn] = f"failed:rc={res.returncode}"
+        log(f"[cache-upload] FAILED {fn} after {dt:.1f}s (rc={res.returncode}): {err}")
+        _emit_cache_event(fn, ok=False, error=f"rc={res.returncode} {err}", elapsed_s=dt)
+        return
+    mb_s = (size / (1024**2)) / dt
+    with _STATE_LOCK:
+        _RUNTIME["cache_upload_status"][fn] = "done"
+    log(f"[cache-upload] DONE {fn} ({size / (1024**3):.2f} GiB in {dt:.1f}s, {mb_s:.0f} MB/s)")
+    _emit_cache_event(fn, ok=True, elapsed_s=dt)
+
+
+def start_cache_uploads(workdir: Path) -> threading.Thread | None:
+    """Upload newly downloaded GGUF files to pre-signed GCS URLs in the background."""
+    upload_urls = CFG.get("cache_upload_urls") or {}
+    if not upload_urls:
+        return None
+    models_dir = workdir / "models"
+    tasks: list[tuple[Path, str]] = []
+    for fn, url in upload_urls.items():
+        if not url:
+            continue
+        p = models_dir / fn
+        if not p.exists():
+            continue
+        if p.is_symlink():
+            log(f"[cache-upload] Skipping {fn} (already mounted from /kaggle/input/)")
+            with _STATE_LOCK:
+                _RUNTIME["cache_upload_status"][fn] = "skipped_cached"
+            continue
+        tasks.append((p, url))
+    if not tasks:
+        return None
+
+    def _runner() -> None:
+        for p, url in tasks:
+            try:
+                _upload_one_to_presigned_url(p, url)
+            except Exception as exc:
+                err = re.sub(r"https?://\S+", "<redacted-url>", str(exc))[:200]
+                with _STATE_LOCK:
+                    _RUNTIME["cache_upload_status"][p.name] = f"failed:{err}"
+                log(f"[cache-upload] ERROR {p.name}: {err}")
+                _emit_cache_event(p.name, ok=False, error=err)
+
+    t = threading.Thread(target=_runner, daemon=True)
+    t.start()
+    return t
+
+
 def download_model_files(workdir: Path) -> Path:
     models_dir = workdir / "models"
     models_dir.mkdir(parents=True, exist_ok=True)
@@ -336,7 +423,7 @@ def smoke_tests(api_key: str, model_alias: str, llama_log: Path | None = None) -
     base = f"http://127.0.0.1:{LLAMA_PORT}"
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
 
-    # 1a. Warmup call (absorbs first-prompt CUDA JIT compilation)
+    # 1a. Warmup call (absorbs first-prompt CUDA JIT compilation + lazy n-gram table fault-in)
     try:
         payload = json.dumps(
             {
@@ -348,7 +435,7 @@ def smoke_tests(api_key: str, model_alias: str, llama_log: Path | None = None) -
         ).encode()
         req = urllib.request.Request(f"{base}/v1/chat/completions", data=payload, headers=headers)
         t0 = time.time()
-        with urllib.request.urlopen(req, timeout=90) as resp:
+        with urllib.request.urlopen(req, timeout=240) as resp:
             data = json.loads(resp.read().decode())
         dt = max(time.time() - t0, 0.01)
         text = (data["choices"][0]["message"].get("content") or "").strip()
@@ -370,7 +457,7 @@ def smoke_tests(api_key: str, model_alias: str, llama_log: Path | None = None) -
         ).encode()
         sreq = urllib.request.Request(f"{base}/v1/chat/completions", data=spd_payload, headers=headers)
         t0 = time.time()
-        with urllib.request.urlopen(sreq, timeout=60) as resp:
+        with urllib.request.urlopen(sreq, timeout=90) as resp:
             sdata = json.loads(resp.read().decode())
         dt = max(time.time() - t0, 0.01)
         toks = sdata.get("usage", {}).get("completion_tokens", 0)
@@ -473,6 +560,7 @@ class ControlProxyHandler(BaseHTTPRequestHandler):
                     "active_requests": active,
                     "smoke_tps": _RUNTIME["smoke_tps"],
                     "tool_call_ok": _RUNTIME["tool_call_ok"],
+                    "cache_upload_status": dict(_RUNTIME["cache_upload_status"]),
                     "gpus": gpu_lines,
                 },
             )
@@ -635,6 +723,8 @@ def main() -> None:
     help_text = help_res.stdout + "\n" + help_res.stderr
 
     model_path = download_model_files(workdir)
+    # Start background upload to private Kaggle Dataset IN PARALLEL with llama-server loading
+    start_cache_uploads(workdir)
     cf_bin = install_cloudflared(workdir)
 
     api_key = f"sk-kr-{secrets.token_urlsafe(18)}"

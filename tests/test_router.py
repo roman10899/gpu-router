@@ -32,7 +32,7 @@ from gpu_router.config import (
 )
 from gpu_router.opencode import get_opencode_status, register_opencode_provider, unset_opencode_default
 from gpu_router.proxy import _make_handler, _make_shared_client, _rotate_kaggle_if_low
-from gpu_router.tui import AccountsScreen, GpuRouterApp, LogsScreen, ModelsScreen
+from gpu_router.tui import AccountsScreen, GpuRouterApp, LogsScreen, ModelsScreen, SettingsScreen
 
 
 def test_flock_concurrent_updates() -> None:
@@ -167,12 +167,18 @@ def test_tui_speed_and_screens() -> None:
             await pilot.pause(0.05)
             assert isinstance(app.screen, AccountsScreen)
             await pilot.press("escape")
+            await pilot.press("down")  # Settings
+            await pilot.press("enter")
+            await pilot.pause(0.05)
+            assert isinstance(app.screen, SettingsScreen)
+            await pilot.press("escape")
             await pilot.press("down", "down", "down")  # Logs
             await pilot.press("enter")
             await pilot.pause(0.05)
             assert isinstance(app.screen, LogsScreen)
             await pilot.press("escape")
             await pilot.press("q")
+            assert RouterConfig().idle_minutes == 120
             print(f"PASS: TUI zero-lag test (first frame {first_frame_ms:.1f}ms, all screens OK)")
 
     asyncio.run(run())

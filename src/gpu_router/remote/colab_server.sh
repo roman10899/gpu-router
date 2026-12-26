@@ -13,7 +13,7 @@ MODEL_FILE="$2"
 MODEL_ALIAS="$3"
 CTX="$4"
 API_KEY="$5"
-IDLE_MINUTES="${6:-20}"
+IDLE_MINUTES="${6:-120}"
 
 WORKDIR="/content/gpu-router"
 LLAMA_TAG="b13710"

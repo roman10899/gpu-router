@@ -25,6 +25,8 @@ CONFIG_PATH = CONFIG_DIR / "config.json"
 CONFIG_LOCK_PATH = CONFIG_DIR / "config.lock"
 STATE_PATH = CONFIG_DIR / "state.json"
 STATE_LOCK_PATH = CONFIG_DIR / "state.lock"
+CACHE_JOBS_PATH = CONFIG_DIR / "cache_jobs.json"
+CACHE_JOBS_LOCK_PATH = CONFIG_DIR / "cache_jobs.lock"
 KAGGLE_ACCOUNTS_DIR = CONFIG_DIR / "kaggle"
 COLAB_ACCOUNTS_DIR = CONFIG_DIR / "colab"
 LOGS_DIR = CONFIG_DIR / "logs"
@@ -115,7 +117,7 @@ class RouterConfig(BaseModel):
     proxy_api_key: str = Field(default_factory=lambda: f"sk-gpurouter-{secrets.token_urlsafe(16)}")
     require_proxy_auth: bool = False  # set True to enforce Bearer token on local /v1/*
     virtual_model_name: str = "uncensored"
-    idle_minutes: int = 20
+    idle_minutes: int = 120
     max_session_hours: float = 11.5
     min_kaggle_hours: float = 0.25
     kaggle_selection_strategy: Literal["most_remaining", "soonest_refresh", "priority"] = "most_remaining"
@@ -132,6 +134,7 @@ class RouterConfig(BaseModel):
     openrouter_api_key_env: str = "OPENROUTER_API_KEY"
     auto_failover: bool = True
     auto_rotate_quota: bool = True
+    auto_cache_kaggle: bool = False
     quota_check_interval_s: int = 180
     kaggle_dataset_cache: dict[str, str] = Field(default_factory=dict)  # "account:model_key" -> owner/dataset-slug
     kaggle_accounts: list[KaggleAccount] = Field(default_factory=list)
