@@ -45,7 +45,7 @@ def validate_account_name(name: str) -> str:
 
 
 def strip_jsonc(raw: str) -> str:
-    """Strip // and /* */ comments and trailing commas from JSONC text safely."""
+    """Strip // and /* */ comments and trailing commas from JSONC text safely (string-aware)."""
     out: list[str] = []
     i = 0
     n = len(raw)
@@ -78,11 +78,34 @@ def strip_jsonc(raw: str) -> str:
                 i += 1
             i += 2
             continue
+        if ch == ",":
+            # Drop trailing comma only outside strings (next non-ws char is } or ])
+            j = i + 1
+            while j < n and raw[j] in " \t\r\n":
+                j += 1
+            # Also skip a comment right between trailing comma and closing bracket
+            while j < n:
+                if raw[j] == "/" and j + 1 < n and raw[j + 1] == "/":
+                    j += 2
+                    while j < n and raw[j] != "\n":
+                        j += 1
+                    while j < n and raw[j] in " \t\r\n":
+                        j += 1
+                elif raw[j] == "/" and j + 1 < n and raw[j + 1] == "*":
+                    j += 2
+                    while j + 1 < n and not (raw[j] == "*" and raw[j + 1] == "/"):
+                        j += 1
+                    j += 2
+                    while j < n and raw[j] in " \t\r\n":
+                        j += 1
+                else:
+                    break
+            if j < n and raw[j] in "}]":
+                i += 1
+                continue
         out.append(ch)
         i += 1
-    cleaned = "".join(out)
-    # Remove trailing commas before } or ] outside strings
-    return re.sub(r",(\s*[}\]])", r"\1", cleaned)
+    return "".join(out)
 
 
 class KaggleAccount(BaseModel):
@@ -155,9 +178,23 @@ class ActiveUpstream(BaseModel):
     is_fallback: bool = False
 
 
+class PendingStart(BaseModel):
+    provider: Literal["kaggle", "colab", "openrouter"] = "kaggle"
+    account_name: str = ""
+    username: str = ""
+    kernel_id: str = ""
+    model_key: str = ""
+    ctx: int = 32768
+    started_at: float = 0.0
+    run_started_at: float | None = None
+    phase: Literal["pushing", "queued", "running", "provisioning"] = "pushing"
+    message: str = ""
+
+
 class RouterState(BaseModel):
     proxy_pid: int | None = None
     active: ActiveUpstream | None = None
+    pending: PendingStart | None = None
     last_request_at: float = 0.0
     total_requests: int = 0
     history: list[dict[str, Any]] = Field(default_factory=list)

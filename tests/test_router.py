@@ -154,32 +154,39 @@ def test_tui_speed_and_screens() -> None:
     async def run() -> None:
         app = GpuRouterApp()
         t0 = time.perf_counter()
-        async with app.run_test(size=(100, 30)) as pilot:
-            # First frame should be instant (no sync HTTP/subprocess!)
-            first_frame_ms = (time.perf_counter() - t0) * 1000
-            await pilot.press("down")  # Models
-            await pilot.press("enter")
-            await pilot.pause(0.05)
-            assert isinstance(app.screen, ModelsScreen)
-            await pilot.press("escape")
-            await pilot.press("down")  # Accounts
-            await pilot.press("enter")
-            await pilot.pause(0.05)
-            assert isinstance(app.screen, AccountsScreen)
-            await pilot.press("escape")
-            await pilot.press("down")  # Settings
-            await pilot.press("enter")
-            await pilot.pause(0.05)
-            assert isinstance(app.screen, SettingsScreen)
-            await pilot.press("escape")
-            await pilot.press("down", "down", "down")  # Logs
-            await pilot.press("enter")
-            await pilot.pause(0.05)
-            assert isinstance(app.screen, LogsScreen)
-            await pilot.press("escape")
-            await pilot.press("q")
-            assert RouterConfig().idle_minutes == 120
-            print(f"PASS: TUI zero-lag test (first frame {first_frame_ms:.1f}ms, all screens OK)")
+        with (
+            patch("gpu_router.tui.ensure_proxy_running", return_value=True),
+            patch("gpu_router.tui.is_proxy_running", return_value=True),
+            patch("gpu_router.tui.fetch_all_quotas", return_value=[]),
+            patch("gpu_router.tui.fetch_all_colab_quotas", return_value=[]),
+            patch("gpu_router.tui.get_proxy_status", return_value={"ok": True, "starting": False, "pending": None}),
+        ):
+            async with app.run_test(size=(100, 30)) as pilot:
+                # First frame should be instant (no sync HTTP/subprocess!)
+                first_frame_ms = (time.perf_counter() - t0) * 1000
+                await pilot.press("down")  # Models
+                await pilot.press("enter")
+                await pilot.pause(0.05)
+                assert isinstance(app.screen, ModelsScreen)
+                await pilot.press("escape")
+                await pilot.press("down")  # Accounts
+                await pilot.press("enter")
+                await pilot.pause(0.05)
+                assert isinstance(app.screen, AccountsScreen)
+                await pilot.press("escape")
+                await pilot.press("down")  # Settings
+                await pilot.press("enter")
+                await pilot.pause(0.05)
+                assert isinstance(app.screen, SettingsScreen)
+                await pilot.press("escape")
+                await pilot.press("down", "down", "down")  # Logs
+                await pilot.press("enter")
+                await pilot.pause(0.05)
+                assert isinstance(app.screen, LogsScreen)
+                await pilot.press("escape")
+                await pilot.press("q")
+                assert RouterConfig().idle_minutes == 120
+                print(f"PASS: TUI zero-lag test (first frame {first_frame_ms:.1f}ms, all screens OK)")
 
     asyncio.run(run())
 
@@ -518,6 +525,7 @@ def test_queue_timeout_and_cache_verifying_state() -> None:
     from gpu_router.config import CONFIG_PATH, _atomic_write_json, config_lock
 
     orig_cfg = load_config()
+    orig_state = load_state()
     orig_jobs = kb.CACHE_JOBS_PATH.read_text(encoding="utf-8") if kb.CACHE_JOBS_PATH.exists() else None
     orig_log = (kb.LOGS_DIR / "kaggle-qtest.log").read_text(encoding="utf-8") if (kb.LOGS_DIR / "kaggle-qtest.log").exists() else None
     acc = KaggleAccount(name="qtest", username="u1", config_dir="/tmp/qtest")
@@ -615,7 +623,332 @@ def test_queue_timeout_and_cache_verifying_state() -> None:
             log_path.write_text(orig_log, encoding="utf-8")
         with config_lock():
             _atomic_write_json(CONFIG_PATH, orig_cfg.model_dump())
+        save_state(orig_state)
     print("PASS: QUEUED timer separation + cache verifying->ready linking guard")
+
+
+def test_windows_cross_platform_fixes() -> None:
+    import os
+    import sys
+    from gpu_router.backends import colab_backend as cb
+    from gpu_router.backends import kaggle_backend as kb
+    from gpu_router.platform_utils import configure_stdio_utf8, is_pid_alive
+    from gpu_router.proxy import stop_proxy
+
+    # 1. Colab script reader always normalizes CRLF -> LF
+    with tempfile.TemporaryDirectory() as td:
+        fake_sh = Path(td) / "colab_server.sh"
+        fake_sh.write_bytes(b"#!/usr/bin/env bash\r\nset -euo pipefail\r\necho ok\r\n")
+        with patch.object(cb, "COLAB_SCRIPT_PATH", fake_sh):
+            out = cb._read_colab_script_lf()
+            assert b"\r" not in out and out == b"#!/usr/bin/env bash\nset -euo pipefail\necho ok\n"
+
+    # 2. _kaggle_python resolves uv tool venv python when kaggle.exe is a trampoline in ~/.local/bin
+    with tempfile.TemporaryDirectory() as td:
+        trampoline = Path(td) / "local_bin" / "kaggle.exe"
+        trampoline.parent.mkdir(parents=True)
+        trampoline.write_bytes(b"MZfake-pe-binary")
+        uv_py = Path(td) / "uv_tools" / "kaggle" / "Scripts" / "python.exe"
+        uv_py.parent.mkdir(parents=True)
+        uv_py.write_bytes(b"fake-python")
+        with (
+            patch.object(kb, "_kaggle_bin", return_value=str(trampoline)),
+            patch.dict(os.environ, {"UV_TOOL_DIR": str(Path(td) / "uv_tools")}),
+        ):
+            assert kb._kaggle_python() == str(uv_py)
+
+    # 3. is_pid_alive reports self True and bogus PID False quickly
+    assert is_pid_alive(os.getpid()) is True
+    assert is_pid_alive(999999999) is False
+
+    # 4. configure_stdio_utf8 is safe to call repeatedly
+    configure_stdio_utf8()
+
+    # 5. stop_proxy clears stale proxy_pid in state.json
+    orig = load_state()
+    try:
+        update_state(lambda s: setattr(s, "proxy_pid", 999999999))
+        cfg = RouterConfig(proxy_port=1)
+        with (
+            patch("gpu_router.proxy.terminate_pid"),
+            patch("gpu_router.proxy.is_pid_alive", return_value=False),
+        ):
+            assert stop_proxy(cfg) is True
+        assert load_state().proxy_pid is None
+    finally:
+        save_state(orig)
+
+    # 6. TUI oc_open does not touch OpenCode config when opencode binary is missing
+    async def _check_missing_oc() -> None:
+        from gpu_router.tui import AccountsScreen, GpuRouterApp, InstallScreen
+
+        app = GpuRouterApp()
+        with (
+            patch("gpu_router.tui.cli_available", return_value=(False, "__nonexistent__")),
+            patch("gpu_router.tui.register_opencode_provider") as m_reg,
+            patch("gpu_router.tui.ensure_proxy_running", return_value=True),
+            patch("gpu_router.tui.is_proxy_running", return_value=True),
+            patch("gpu_router.tui.fetch_all_quotas", return_value=[]),
+            patch("gpu_router.tui.fetch_all_colab_quotas", return_value=[]),
+            patch("gpu_router.tui.get_proxy_status", return_value={"ok": True, "starting": False, "pending": None}),
+        ):
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.05)
+                menu = app.query_one("#menu")
+                # Home menu offers one-click Kaggle CLI install when missing
+                ids = [str(menu.get_option_at_index(i).id) for i in range(menu.option_count)]
+                assert "install_kaggle" in ids, f"Expected install_kaggle in home menu, got {ids}"
+
+                idx = ids.index("oc_open")
+                menu.highlighted = idx
+                await pilot.press("enter")
+                await pilot.pause(0.05)
+                m_reg.assert_not_called()
+
+                # Home install button opens InstallScreen
+                menu.highlighted = ids.index("install_kaggle")
+                await pilot.press("enter")
+                await pilot.pause(0.05)
+                assert isinstance(app.screen, InstallScreen)
+                await pilot.press("escape")
+                await pilot.pause(0.05)
+
+                # AccountsScreen clicking add_kaggle while missing opens InstallScreen & installs cleanly
+                app.push_screen(AccountsScreen())
+                await pilot.pause(0.05)
+                acc_list = app.screen.query_one("#acc-list")
+                acc_ids = [str(acc_list.get_option_at_index(i).id) for i in range(acc_list.option_count)]
+                assert "install_kaggle" in acc_ids and "install_colab" in acc_ids
+                acc_list.highlighted = acc_ids.index("add_kaggle")
+                await pilot.press("enter")
+                await pilot.pause(0.05)
+                assert isinstance(app.screen, InstallScreen)
+                with patch("gpu_router.tui.install_provider_cli", return_value=(True, "Installed Kaggle CLI")) as m_inst:
+                    await pilot.press("enter")  # "Install Kaggle CLI now"
+                    await pilot.pause(0.1)
+                    m_inst.assert_called_once_with("kaggle")
+                    assert isinstance(app.screen, AccountsScreen)
+
+    asyncio.run(_check_missing_oc())
+
+    # 7. Missing colab CLI raises clear RuntimeError without creating orphan directory
+    with tempfile.TemporaryDirectory() as td:
+        fake_colab_dir = Path(td) / "colab"
+        with (
+            patch.object(cb, "COLAB_ACCOUNTS_DIR", fake_colab_dir),
+            patch.object(cb, "colab_available", return_value=False),
+        ):
+            try:
+                cb.login_colab_account("no_cli_acc")
+                raise AssertionError("Expected RuntimeError when colab CLI is missing")
+            except RuntimeError as exc:
+                assert "google-colab-cli" in str(exc)
+            assert not (fake_colab_dir / "no_cli_acc").exists()
+
+    # 8. provider_install_command prefers uv when available
+    from gpu_router.platform_utils import provider_install_command, provider_install_hint
+
+    with patch("gpu_router.platform_utils.cli_available", side_effect=lambda n: (n == "uv", "uv")):
+        assert provider_install_command("kaggle") == ["uv", "tool", "install", "kaggle"]
+        assert provider_install_hint("colab") == "uv tool install google-colab-cli"
+
+    print("PASS: Windows CRLF->LF, uv tool _kaggle_python, is_pid_alive, stop_proxy PID clear, missing CLI UX & InstallScreen")
+
+
+def test_persistent_proxy_start_and_resume() -> None:
+    from gpu_router.config import PendingStart
+    from gpu_router.proxy import _run_background_start
+
+    cfg = RouterConfig(
+        kaggle_accounts=[KaggleAccount(name="k1", username="u1", config_dir="/tmp/k1")]
+    )
+    orig = load_state()
+    try:
+        # 1. HTTP /__router/start, /__router/status (pending), and /__router/cancel-start
+        pending = PendingStart(
+            provider="kaggle",
+            account_name="k1",
+            username="u1",
+            kernel_id="u1/gpu-router-2t4",
+            model_key="qwen3-coder-30b",
+            ctx=98304,
+            started_at=time.time() - 45,
+            phase="queued",
+            message="Waiting in Kaggle GPU queue (QUEUED)...",
+        )
+        update_state(lambda s: (setattr(s, "active", None), setattr(s, "pending", pending)))
+
+        # Re-opening TUI immediately shows pending QUEUED state and Cancel startup option
+        async def _check_tui_pending() -> None:
+            app = GpuRouterApp()
+            with (
+                patch("gpu_router.tui.ensure_proxy_running", return_value=True),
+                patch("gpu_router.tui.is_proxy_running", return_value=True),
+                patch("gpu_router.tui.fetch_all_quotas", return_value=[]),
+                patch("gpu_router.tui.fetch_all_colab_quotas", return_value=[]),
+                patch("gpu_router.tui.get_proxy_status", return_value={"ok": True, "starting": True, "pending": pending.model_dump()}),
+            ):
+                async with app.run_test(size=(100, 30)) as pilot:
+                    await pilot.pause(0.05)
+                    status_txt = str(app.query_one("#status-line").render())
+                    assert "QUEUED" in status_txt and "kaggle/k1" in status_txt, repr(status_txt)
+                    menu = app.query_one("#menu")
+                    assert str(menu.get_option_at_index(0).id) == "stop"
+
+        asyncio.run(_check_tui_pending())
+
+        # 2. _run_background_start with resume_pending calls wait_for_kaggle_ready (NO re-push!)
+        fake_up = ActiveUpstream(
+            provider="kaggle",
+            account_name="k1",
+            username="u1",
+            kernel_id="u1/gpu-router-2t4",
+            model_key="qwen3-coder-30b",
+            model_alias="qwen3-target",
+            url="https://resumed.trycloudflare.com",
+            api_key="rk",
+            ctx=98304,
+            started_at=time.time(),
+        )
+        with (
+            patch("gpu_router.proxy.load_config", return_value=cfg),
+            patch("gpu_router.proxy.wait_for_kaggle_ready", return_value=fake_up) as m_wait,
+            patch("gpu_router.proxy.start_kaggle") as m_push,
+            patch("gpu_router.proxy.sync_opencode_context_if_registered"),
+        ):
+            _run_background_start(resume_pending=pending)
+            m_wait.assert_called_once()
+            m_push.assert_not_called()
+        after = load_state()
+        assert after.pending is None and after.active is not None and after.active.url == "https://resumed.trycloudflare.com"
+
+        # 3. Proxy HTTP endpoints expose pending & cancel-start clears it
+        update_state(lambda s: (setattr(s, "active", None), setattr(s, "pending", pending)))
+        client = _make_shared_client()
+        px = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler({"cfg": cfg}, client))
+        px_port = px.server_address[1]
+        threading.Thread(target=px.serve_forever, daemon=True).start()
+        try:
+            rs = httpx.get(f"http://127.0.0.1:{px_port}/__router/status")
+            assert rs.status_code == 200 and rs.json()["pending"]["kernel_id"] == "u1/gpu-router-2t4"
+            with patch("gpu_router.proxy.cancel_kaggle_pending_kernel", return_value=(True, "Deleted u1/gpu-router-2t4")) as m_cancel:
+                rc = httpx.post(f"http://127.0.0.1:{px_port}/__router/cancel-start")
+                assert rc.status_code == 200 and rc.json()["ok"] is True
+                assert "Deleted" in rc.json()["message"]
+                m_cancel.assert_called_once()
+            assert load_state().pending is None
+        finally:
+            px.shutdown()
+            client.close()
+    finally:
+        save_state(orig)
+
+    # 4. cancel_kaggle_pending_kernel calls `kaggle kernels delete -y` for managed slug only
+    import subprocess
+    from gpu_router.backends import kaggle_backend as kb
+
+    acc = KaggleAccount(name="k1", username="u1", config_dir="/tmp/k1")
+    with (
+        patch.object(kb, "ensure_fresh_kaggle_token"),
+        patch.object(kb.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "deleted", "")) as m_del,
+    ):
+        ok, msg = kb.cancel_kaggle_pending_kernel(acc, "u1/gpu-router-2t4", managed_slug="gpu-router-2t4")
+        assert ok is True and "Deleted" in msg
+        assert m_del.call_args[0][0][-3:] == ["delete", "-y", "u1/gpu-router-2t4"]
+        # Safety guard: refuses to delete user's unrelated kernel
+        m_del.reset_mock()
+        ok2, msg2 = kb.cancel_kaggle_pending_kernel(acc, "u1/my-important-nb", managed_slug="gpu-router-2t4")
+        assert ok2 is False and "Refusing" in msg2
+        m_del.assert_not_called()
+
+    print("PASS: Persistent proxy startup, pending state across TUI restart & queued Kaggle delete-cancel")
+
+
+def test_audit_regressions_v013() -> None:
+    import importlib.util
+    import socket
+    from gpu_router.backends.kaggle_backend import stage_kernel_dir
+    from gpu_router.config import strip_jsonc
+
+    # 1. strip_jsonc preserves ", }" / ",]" inside string literals while removing real trailing commas
+    raw = '{"note": "keep, ] and , } intact", "arr": [1, 2, /* c */], "obj": {"a": 1,}}'
+    parsed = json.loads(strip_jsonc(raw))
+    assert parsed["note"] == "keep, ] and , } intact"
+    assert parsed["arr"] == [1, 2]
+    assert parsed["obj"] == {"a": 1}
+
+    # 2. Subdirectory GGUF cache upload event emits relative key (swift-qwen4-35b-iq3)
+    with tempfile.TemporaryDirectory() as td:
+        stage_kernel_dir(Path(td), "u", "s", "a", get_model("swift-qwen4-35b-iq3"), 65536, 0, 11.5)
+        spec = importlib.util.spec_from_file_location("ks_audit", str(Path(td) / "server.py"))
+        ks = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ks)
+        sub_file = Path(td) / "GSQ-RCO-IQ3_S" / "shard1.gguf"
+        sub_file.parent.mkdir(parents=True)
+        sub_file.write_bytes(b"x" * 16)
+        emitted: list[str] = []
+        with (
+            patch.object(ks.subprocess, "run", return_value=type("R", (), {"returncode": 0, "stderr": ""})()),
+            patch.object(ks, "_emit_cache_event", side_effect=lambda fn, **_kw: emitted.append(fn)),
+        ):
+            ks._upload_one_to_presigned_url(sub_file, "https://example.invalid/put", event_key="GSQ-RCO-IQ3_S/shard1.gguf")
+        assert emitted == ["GSQ-RCO-IQ3_S/shard1.gguf"], f"Wrong cache event key: {emitted}"
+
+    # 3. Proxy /__router/* auth + cross-origin guard + query strings + CORS + malformed body 400
+    orig = load_state()
+    sec_cfg = RouterConfig(require_proxy_auth=True, proxy_api_key="tok-v013")
+    client = _make_shared_client()
+    px = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler({"cfg": sec_cfg}, client))
+    port = px.server_address[1]
+    threading.Thread(target=px.serve_forever, daemon=True).start()
+    try:
+        update_state(lambda s: setattr(
+            s, "active",
+            ActiveUpstream(
+                provider="colab", account_name="g1", model_key="m",
+                model_alias="m-alias", url="http://127.0.0.1:9",
+                api_key="k", ctx=8192, started_at=time.time(),
+            ),
+        ))
+        # Cross-origin browser request to mutating /__router/* must be rejected with 403
+        r_csrf = httpx.post(f"http://127.0.0.1:{port}/__router/start", headers={"Origin": "https://evil.example"})
+        assert r_csrf.status_code == 403
+        # Missing Bearer token on /__router/* when require_proxy_auth=True must return 401
+        r_401 = httpx.post(f"http://127.0.0.1:{port}/__router/reload")
+        assert r_401.status_code == 401
+        r_ok = httpx.post(f"http://127.0.0.1:{port}/__router/reload", headers={"Authorization": "Bearer tok-v013"})
+        assert r_ok.status_code == 200
+        # Query strings on meta routes work
+        assert httpx.get(f"http://127.0.0.1:{port}/health?ping=1").status_code == 200
+        assert httpx.get(f"http://127.0.0.1:{port}/v1/models?x=1").status_code == 200
+        # OPTIONS returns CORS headers
+        ro = httpx.options(f"http://127.0.0.1:{port}/v1/chat/completions")
+        assert ro.status_code == 204 and ro.headers.get("access-control-allow-origin") == "*"
+        # Malformed Content-Length and chunked size return clean 400 JSON
+        for bad_req in (
+            f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer tok-v013\r\nContent-Length: abc\r\nConnection: close\r\n\r\n",
+            f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer tok-v013\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nZZZZ\r\n",
+        ):
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sock.sendall(bad_req.encode())
+                resp = sock.recv(4096)
+            assert b"400 Bad Request" in resp, f"Expected 400, got {resp!r}"
+    finally:
+        px.shutdown()
+        client.close()
+        save_state(orig)
+
+    # 4. cli config set rejects invalid boolean values instead of silently coercing to False
+    from typer.testing import CliRunner
+    from gpu_router.cli import app as cli_app
+
+    runner = CliRunner()
+    res_bad = runner.invoke(cli_app, ["config", "set", "require_proxy_auth", "banana"])
+    assert res_bad.exit_code == 1 and "expected boolean" in res_bad.stdout
+    res_bad_m = runner.invoke(cli_app, ["cache", "link", "not-a-real-model", "user/ds"])
+    assert res_bad_m.exit_code == 1 and "Unknown model" in res_bad_m.stdout
+
+    print("PASS: v0.1.3 audit regressions (strip_jsonc, subdir cache key, /__router/* CSRF+auth, 400s, strict bool)")
 
 
 if __name__ == "__main__":
@@ -635,4 +968,7 @@ if __name__ == "__main__":
     test_kaggle_quota_json_and_arg_filter()
     test_doh_rewrite_and_key_redaction()
     test_queue_timeout_and_cache_verifying_state()
-    print("\nALL 16 TESTS PASSED!")
+    test_windows_cross_platform_fixes()
+    test_persistent_proxy_start_and_resume()
+    test_audit_regressions_v013()
+    print("\nALL 19 TESTS PASSED!")

@@ -22,14 +22,16 @@ from gpu_router.config import (
     CACHE_JOBS_PATH,
     ActiveUpstream,
     KaggleAccount,
+    PendingStart,
     RouterConfig,
     LOGS_DIR,
     _atomic_write_json,
     cache_key_for,
     get_cached_dataset,
     update_config,
+    update_state,
 )
-from gpu_router.platform_utils import file_lock, find_cli, is_pid_alive, rewrite_url_with_doh, spawn_detached_kwargs, terminate_pid
+from gpu_router.platform_utils import file_lock, find_cli, is_pid_alive, no_window_kwargs, popen_detached, rewrite_url_with_doh, terminate_pid
 
 REMOTE_SCRIPT_PATH = Path(__file__).resolve().parent.parent / "remote" / "kaggle_server.py"
 
@@ -65,7 +67,10 @@ def get_account_username(account: KaggleAccount) -> str:
         env=_account_env(account),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=15,
+        **no_window_kwargs(),
     )
     for line in (res.stdout + "\n" + res.stderr).splitlines():
         if "username:" in line.lower():
@@ -160,7 +165,10 @@ def ensure_fresh_kaggle_token(account: KaggleAccount, min_ttl_seconds: int = 180
             env=_account_env(account),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=20,
+            **no_window_kwargs(),
         )
         return res.returncode == 0
     except Exception:
@@ -176,7 +184,10 @@ def fetch_account_quota(account: KaggleAccount) -> QuotaInfo:
             env=_account_env(account),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=25,
+            **no_window_kwargs(),
         )
         if res.returncode != 0:
             # Older kaggle CLI versions may not support --format json
@@ -187,7 +198,10 @@ def fetch_account_quota(account: KaggleAccount) -> QuotaInfo:
                     env=_account_env(account),
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=25,
+                    **no_window_kwargs(),
                 )
             if res.returncode != 0:
                 err = (res.stderr or res.stdout).strip()[:200]
@@ -306,13 +320,12 @@ def ensure_kaggle_log_stream(account: KaggleAccount, kernel_id: str) -> Path:
 
     log_fh = open(log_file, "a", encoding="utf-8")
     try:
-        proc = subprocess.Popen(
+        proc = popen_detached(
             [_kaggle_bin(), "kernels", "logs", kernel_id, "-f"],
             env=_account_env(account),
             stdout=log_fh,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
-            **spawn_detached_kwargs(),
         )
     finally:
         log_fh.close()
@@ -322,22 +335,46 @@ def ensure_kaggle_log_stream(account: KaggleAccount, kernel_id: str) -> Path:
 
 def _kaggle_python() -> str:
     """Locate the Python interpreter belonging to the installed `kaggle` CLI tool."""
+    import sys
+
     kbin = Path(_kaggle_bin())
     if kbin.exists():
-        # Windows/venv sibling python
+        # Direct venv / conda sibling python
         for cand in (kbin.parent / "python.exe", kbin.parent / "python"):
             if cand.exists():
                 return str(cand)
-        # POSIX shebang (e.g., uv tool wrapper script)
-        try:
-            first = kbin.read_text(encoding="utf-8", errors="ignore").splitlines()[0]
-            if first.startswith("#!"):
-                interp = first[2:].strip().split()[0]
-                if Path(interp).exists():
-                    return interp
-        except Exception:
-            pass
-    import sys
+        # POSIX shebang (e.g., uv tool / pipx wrapper script; skip Windows PE .exe trampolines)
+        if kbin.suffix.lower() != ".exe":
+            try:
+                first_bytes = kbin.read_bytes()[:256]
+                if first_bytes.startswith(b"#!"):
+                    first = first_bytes.decode("utf-8", errors="ignore").splitlines()[0]
+                    interp = first[2:].strip().split()[0]
+                    if Path(interp).exists():
+                        return interp
+            except Exception:
+                pass
+
+    # uv tool / pipx isolated venv locations (especially Windows where ~/.local/bin/*.exe are trampolines)
+    tool_candidates: list[Path] = []
+    uv_tool_dir = os.environ.get("UV_TOOL_DIR")
+    if uv_tool_dir:
+        tool_candidates.append(Path(uv_tool_dir) / "kaggle" / "Scripts" / "python.exe")
+        tool_candidates.append(Path(uv_tool_dir) / "kaggle" / "bin" / "python")
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            tool_candidates.append(Path(appdata) / "uv" / "tools" / "kaggle" / "Scripts" / "python.exe")
+        tool_candidates.append(Path.home() / "pipx" / "venvs" / "kaggle" / "Scripts" / "python.exe")
+        tool_candidates.append(Path.home() / ".local" / "share" / "uv" / "tools" / "kaggle" / "Scripts" / "python.exe")
+    else:
+        xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+        tool_candidates.append(xdg_data / "uv" / "tools" / "kaggle" / "bin" / "python")
+        tool_candidates.append(xdg_data / "pipx" / "venvs" / "kaggle" / "bin" / "python")
+    for cand in tool_candidates:
+        if cand.exists():
+            return str(cand)
+
     return sys.executable
 
 
@@ -395,7 +432,10 @@ def reserve_dataset_blob_uploads(
         env=_account_env(account),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=60,
+        **no_window_kwargs(),
     )
     if res.returncode != 0:
         raise RuntimeError(f"Failed to reserve Kaggle Dataset uploads:\n{res.stderr or res.stdout}")
@@ -466,7 +506,10 @@ def finalize_dataset_upload(
         env=_account_env(account),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=90,
+        **no_window_kwargs(),
     )
     if res.returncode != 0:
         raise RuntimeError(f"Failed to finalize Kaggle Dataset:\n{res.stderr or res.stdout}")
@@ -543,6 +586,7 @@ def _check_dataset_ready(account: KaggleAccount, dataset_ref: str) -> str:
             encoding="utf-8",
             errors="replace",
             timeout=15,
+            **no_window_kwargs(),
         )
         if res.returncode == 0:
             return res.stdout.strip().lower()
@@ -701,86 +745,87 @@ def stage_kernel_dir(
     return kernel_id
 
 
-def start_kaggle(
-    cfg: RouterConfig,
+def _update_pending(
+    kernel_id: str,
+    phase: str | None = None,
+    message: str | None = None,
+    run_started_at: float | None = None,
+) -> None:
+    def _apply(st) -> None:
+        if st.pending is None or (kernel_id and st.pending.kernel_id != kernel_id):
+            return
+        if phase is not None:
+            st.pending.phase = phase
+        if message is not None:
+            st.pending.message = message[:140]
+        if run_started_at is not None and st.pending.run_started_at is None:
+            st.pending.run_started_at = run_started_at
+
+    update_state(_apply)
+
+
+def cancel_kaggle_pending_kernel(
     account: KaggleAccount,
-    model: ModelProfile,
-    ctx: int | None = None,
-    timeout_s: int | None = None,
-    on_progress: Callable[[str], None] | None = None,
-    cancel_event: threading.Event | None = None,
-    cache_auto: bool = False,
-) -> ActiveUpstream:
-    ctx_val = ctx or model.default_ctx
-    total_gb = model.vram_gb + model.ram_table_gb
-    eff_timeout = timeout_s if timeout_s is not None else (1200 if total_gb > 20.0 else 900)
-    ensure_fresh_kaggle_token(account)
-    username = get_account_username(account)
-    if not username:
-        raise RuntimeError(f"Could not determine username for Kaggle account '{account.name}'")
+    kernel_id: str,
+    managed_slug: str = "gpu-router-2t4",
+) -> tuple[bool, str]:
+    """Delete a queued/pre-ready managed Kaggle kernel so it cannot hang in queue or burn quota.
 
-    if cancel_event and cancel_event.is_set():
-        raise StartCancelled(f"Cancelled before pushing Kaggle kernel for '{account.name}'.")
-
-    dataset_sources: list[str] = []
-    cached_ds = get_cached_dataset(cfg, account.name, model.key, username=username)
-    if cached_ds:
-        dataset_sources.append(cached_ds)
-
-    cache_upload_urls: dict[str, str] = {}
-    if cache_auto and not cached_ds:
-        ds_slug = f"gguf-{model.key}"
-        if on_progress:
-            on_progress(f"Reserving private Kaggle Dataset upload slots ({username}/{ds_slug})...")
-        try:
-            reserved = reserve_dataset_blob_uploads(account, model)
-            cache_upload_urls = {fn: str(info["create_url"]) for fn, info in reserved.items()}
-            save_pending_cache_job(account.name, username, model.key, ds_slug, reserved)
-            if on_progress:
-                on_progress(f"Auto-cache armed for {len(reserved)} file(s) -> {username}/{ds_slug} (private)")
-        except Exception as exc:
-            if on_progress:
-                on_progress(f"Auto-cache reservation skipped ({exc}); continuing normal launch...")
-
-    with tempfile.TemporaryDirectory(prefix="gpu-router-kaggle-") as tmp:
-        stage = Path(tmp)
-        kernel_id = stage_kernel_dir(
-            dst_dir=stage,
-            username=username,
-            slug=cfg.kaggle_kernel_slug,
-            account_name=account.name,
-            model=model,
-            ctx=ctx_val,
-            idle_minutes=cfg.idle_minutes,
-            max_hours=cfg.max_session_hours,
-            dataset_sources=dataset_sources,
-            cache_upload_urls=cache_upload_urls,
-        )
-        if on_progress:
-            ds_note = f", cache={cached_ds}" if cached_ds else ""
-            on_progress(f"Pushing private kernel {kernel_id} (account={account.name}, model={model.key}{ds_note})...")
-        push = subprocess.run(
-            [_kaggle_bin(), "kernels", "push", "-p", str(stage), "--accelerator", "NvidiaTeslaT4"],
+    Kaggle's public API exposes `POST /api/v1/kernels/cancel-session/{kernel_session_id}`,
+    but `push`/`status` do not return `kernel_session_id`. Because `gpu-router` regenerates
+    its private managed kernel on every launch, deleting it via `kaggle kernels delete -y`
+    is the reliable official CLI way to abort a QUEUED/warming run without opening a browser.
+    """
+    if not kernel_id or "/" not in kernel_id:
+        return False, "No kernel ID to cancel."
+    _owner, slug = kernel_id.split("/", 1)
+    if managed_slug and slug != managed_slug:
+        return False, f"Refusing to delete unmanaged kernel '{kernel_id}' (expected slug '{managed_slug}')."
+    try:
+        ensure_fresh_kaggle_token(account)
+        res = subprocess.run(
+            [_kaggle_bin(), "kernels", "delete", "-y", kernel_id],
             env=_account_env(account),
             capture_output=True,
             text=True,
-            timeout=60,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            **no_window_kwargs(),
         )
-        if push.returncode != 0:
-            raise RuntimeError(f"kaggle kernels push failed:\n{push.stderr or push.stdout}")
+        if res.returncode == 0:
+            return True, f"Deleted queued/pending Kaggle kernel {kernel_id} (quota protected)."
+        err = (res.stderr or res.stdout).strip().splitlines()
+        detail = err[-1][:120] if err else f"exit {res.returncode}"
+        return False, f"Could not delete {kernel_id} ({detail}). Cancel at https://www.kaggle.com/code/{kernel_id}"
+    except Exception as exc:
+        return False, f"Could not delete {kernel_id} ({exc}). Cancel at https://www.kaggle.com/code/{kernel_id}"
 
-    if cancel_event and cancel_event.is_set():
-        raise StartCancelled(
-            f"Cancelled after pushing {kernel_id} (remote idle auto-stop remains active; "
-            f"to stop earlier open https://www.kaggle.com/code/{kernel_id})."
-        )
 
-    stop_kaggle_log_stream(account.name)
+def wait_for_kaggle_ready(
+    account: KaggleAccount,
+    username: str,
+    kernel_id: str,
+    model: ModelProfile,
+    ctx_val: int,
+    timeout_s: int | None = None,
+    started_at: float | None = None,
+    run_started_at: float | None = None,
+    on_progress: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    reset_log: bool = False,
+    managed_slug: str = "gpu-router-2t4",
+) -> ActiveUpstream:
+    """Poll an already-pushed Kaggle kernel until GPU_ROUTER_READY appears or it fails/cancels."""
+    total_gb = model.vram_gb + model.ram_table_gb
+    eff_timeout = timeout_s if timeout_s is not None else (1200 if total_gb > 20.0 else 900)
     log_file = LOGS_DIR / f"kaggle-{account.name}.log"
-    log_file.write_text("", encoding="utf-8")
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    if reset_log:
+        stop_kaggle_log_stream(account.name)
+        log_file.write_text("", encoding="utf-8")
 
-    t0 = time.time()
-    run_started_at: float | None = None
+    t0 = started_at if started_at and started_at > 0 else time.time()
     queue_timeout_s = 4 * 3600
     last_line = ""
     last_status = ""
@@ -813,10 +858,10 @@ def start_kaggle(
                         )
                     )
                     raise StartCancelled(f"Cancelled startup of {kernel_id}; remote shutdown sent.")
-                raise StartCancelled(
-                    f"Cancelled startup of {kernel_id} before tunnel became ready "
-                    f"(remote idle auto-stop remains active; cancel manually at https://www.kaggle.com/code/{kernel_id})."
-                )
+                _ok, cancel_msg = cancel_kaggle_pending_kernel(account, kernel_id, managed_slug=managed_slug)
+                if on_progress:
+                    on_progress(cancel_msg)
+                raise StartCancelled(cancel_msg)
 
             if not stream_started:
                 ensure_fresh_kaggle_token(account)
@@ -828,12 +873,14 @@ def start_kaggle(
                     encoding="utf-8",
                     errors="replace",
                     timeout=15,
+                    **no_window_kwargs(),
                 ).stdout.strip()
                 st_up = st.upper()
                 if "QUEUED" in st_up:
                     msg = "Waiting in Kaggle GPU queue (QUEUED)..."
                     if msg != last_status:
                         last_status = msg
+                        _update_pending(kernel_id, phase="queued", message=msg)
                         if on_progress:
                             on_progress(msg)
                     if cancel_event:
@@ -849,8 +896,10 @@ def start_kaggle(
                         run_started_at = time.time()
                     ensure_kaggle_log_stream(account, kernel_id)
                     stream_started = True
+                    msg = "Kernel RUNNING — attaching live log stream..."
+                    _update_pending(kernel_id, phase="running", message=msg, run_started_at=run_started_at)
                     if on_progress:
-                        on_progress("Kernel RUNNING — attaching live log stream...")
+                        on_progress(msg)
 
             txt = read_log_tail(log_file, max_bytes=131072)
             # Ignore transient 400 from logs/stream when kernel just left QUEUED
@@ -863,12 +912,14 @@ def start_kaggle(
                     encoding="utf-8",
                     errors="replace",
                     timeout=15,
+                    **no_window_kwargs(),
                 ).stdout.strip()
                 if "QUEUED" in st_chk.upper():
                     stop_kaggle_log_stream(account.name)
                     log_file.write_text("", encoding="utf-8")
                     stream_started = False
                     run_started_at = None
+                    _update_pending(kernel_id, phase="queued", message="Waiting in Kaggle GPU queue (QUEUED)...")
                     if cancel_event:
                         cancel_event.wait(8)
                     else:
@@ -923,6 +974,7 @@ def start_kaggle(
                         encoding="utf-8",
                         errors="replace",
                         timeout=15,
+                        **no_window_kwargs(),
                     ).stdout.strip()
                     if any(k in st.upper() for k in ("ERROR", "CANCEL", "COMPLETE")):
                         tail = "\n".join(txt.splitlines()[-30:])
@@ -932,6 +984,7 @@ def start_kaggle(
             lines = [ln.strip() for ln in txt.replace("\r", "\n").splitlines() if ln.strip()]
             if lines and lines[-1] != last_line and "400 Client Error: Bad Request" not in lines[-1]:
                 last_line = lines[-1]
+                _update_pending(kernel_id, phase="running", message=last_line[:110])
                 if on_progress:
                     on_progress(last_line[:110])
             if cancel_event:
@@ -944,6 +997,111 @@ def start_kaggle(
     finally:
         if not keep_stream:
             stop_kaggle_log_stream(account.name)
+
+
+def start_kaggle(
+    cfg: RouterConfig,
+    account: KaggleAccount,
+    model: ModelProfile,
+    ctx: int | None = None,
+    timeout_s: int | None = None,
+    on_progress: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    cache_auto: bool = False,
+) -> ActiveUpstream:
+    ctx_val = ctx or model.default_ctx
+    ensure_fresh_kaggle_token(account)
+    username = get_account_username(account)
+    if not username:
+        raise RuntimeError(f"Could not determine username for Kaggle account '{account.name}'")
+
+    if cancel_event and cancel_event.is_set():
+        raise StartCancelled(f"Cancelled before pushing Kaggle kernel for '{account.name}'.")
+
+    dataset_sources: list[str] = []
+    cached_ds = get_cached_dataset(cfg, account.name, model.key, username=username)
+    if cached_ds:
+        dataset_sources.append(cached_ds)
+
+    cache_upload_urls: dict[str, str] = {}
+    if cache_auto and not cached_ds:
+        ds_slug = f"gguf-{model.key}"
+        if on_progress:
+            on_progress(f"Reserving private Kaggle Dataset upload slots ({username}/{ds_slug})...")
+        try:
+            reserved = reserve_dataset_blob_uploads(account, model)
+            cache_upload_urls = {fn: str(info["create_url"]) for fn, info in reserved.items()}
+            save_pending_cache_job(account.name, username, model.key, ds_slug, reserved)
+            if on_progress:
+                on_progress(f"Auto-cache armed for {len(reserved)} file(s) -> {username}/{ds_slug} (private)")
+        except Exception as exc:
+            if on_progress:
+                on_progress(f"Auto-cache reservation skipped ({exc}); continuing normal launch...")
+
+    with tempfile.TemporaryDirectory(prefix="gpu-router-kaggle-") as tmp:
+        stage = Path(tmp)
+        kernel_id = stage_kernel_dir(
+            dst_dir=stage,
+            username=username,
+            slug=cfg.kaggle_kernel_slug,
+            account_name=account.name,
+            model=model,
+            ctx=ctx_val,
+            idle_minutes=cfg.idle_minutes,
+            max_hours=cfg.max_session_hours,
+            dataset_sources=dataset_sources,
+            cache_upload_urls=cache_upload_urls,
+        )
+        if on_progress:
+            ds_note = f", cache={cached_ds}" if cached_ds else ""
+            on_progress(f"Pushing private kernel {kernel_id} (account={account.name}, model={model.key}{ds_note})...")
+        push = subprocess.run(
+            [_kaggle_bin(), "kernels", "push", "-p", str(stage), "--accelerator", "NvidiaTeslaT4"],
+            env=_account_env(account),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            **no_window_kwargs(),
+        )
+        if push.returncode != 0:
+            raise RuntimeError(f"kaggle kernels push failed:\n{push.stderr or push.stdout}")
+
+    if cancel_event and cancel_event.is_set():
+        _ok, cancel_msg = cancel_kaggle_pending_kernel(account, kernel_id, managed_slug=cfg.kaggle_kernel_slug)
+        raise StartCancelled(cancel_msg)
+
+    pending = PendingStart(
+        provider="kaggle",
+        account_name=account.name,
+        username=username,
+        kernel_id=kernel_id,
+        model_key=model.key,
+        ctx=ctx_val,
+        started_at=time.time(),
+        phase="queued",
+        message="Pushed — waiting for Kaggle status...",
+    )
+    update_state(lambda s: setattr(s, "pending", pending))
+
+    try:
+        return wait_for_kaggle_ready(
+            account=account,
+            username=username,
+            kernel_id=kernel_id,
+            model=model,
+            ctx_val=ctx_val,
+            timeout_s=timeout_s,
+            started_at=pending.started_at,
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+            reset_log=True,
+            managed_slug=cfg.kaggle_kernel_slug,
+        )
+    except Exception:
+        update_state(lambda s: setattr(s, "pending", None) if (s.pending and s.pending.kernel_id == kernel_id) else None)
+        raise
 
 
 def stop_kaggle_remote(active: ActiveUpstream) -> bool:

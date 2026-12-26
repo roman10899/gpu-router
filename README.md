@@ -74,11 +74,13 @@ Measured end-to-end through `http://127.0.0.1:18100/v1` → Cloudflare Quick Tun
 
 | Key | Tier | Architecture | VRAM (+ RAM tbl) | Default Ctx | Est. tok/s | Notes |
 |---|---|---|---:|---:|---:|---|
-| **`qwen3-coder-30b` ★** | `kaggle` | MoE 30B / 3B active | `17.3G` | `49152` | `78–81*` | **Live-verified** single file, fast coder, tools OK |
-| `qwen4-35b` ★ | `kaggle` | MoE 35B / 3B active | `19.1G` + `10.7G` | `32768` | `45–75` | Heretic v3 (0 routed experts touched), n-gram table in RAM |
-| `qwen4-35b-hq` | `kaggle` | MoE 35B / 3B active | `23.0G` + `10.7G` | `24576` | `40–65` | Max quality Qwen4-35B-A3B Heretic v3 |
-| `qwen38-27b` | `kaggle` | Dense 27B | `15.4G` | `49152` | `12–16` | Verified multilingual + tool-calling gate (`KL≈0.0085`) |
-| `gemma4-26b` | `kaggle` | MoE 26B / 4B active | `15.7G` | `32768` | `35–55` | Fast MoE with strong prose & scripting |
+| **`qwen4-35b` ★** | `kaggle` | MoE 35B / 3B active | `19.1G` + `10.7G` | `65536` | `38–47*` | **Live-verified** Heretic v3 (thinking enabled, tools OK, n-gram table in RAM) |
+| `swift-qwen4-35b-iq3` | `kaggle` | MoE 35B / 3B active (`IQ3_S`) | `16.0G` + `10.7G` | `65536` | `40–55` | Heretic v3 + Multilingual-Fix LoRA, lighter shard 1 |
+| `qwen4-35b-hq` | `kaggle` | MoE 35B / 3B active | `23.0G` + `10.7G` | `32768` | `40–65` | Max quality Qwen4-35B-A3B Heretic v3 (tighter ctx headroom) |
+| **`qwen3-coder-30b` ★** | `kaggle` | MoE 30B / 3B active | `17.3G` | `98304` | `68–81*` | **Live-verified** single file, fast coder, tools OK |
+| `qwen38-27b` | `kaggle` | Dense 27B | `15.4G` | `65536` | `12–16` | Verified multilingual + tool-calling gate (`KL≈0.0085`) |
+| `gemma4-26b` | `kaggle` | MoE 26B / 4B active | `15.7G` | `65536` | `35–55` | Fast MoE with strong prose & scripting |
+| **`qwen3-coder-30b-iq3` ★** | `colab` | MoE 30B / 3B (`IQ3_XXS`) | `11.0G` | `24576` | `40–60` | Fastest MoE coder for Colab `1× T4` |
 | **`qwen38-27b-iq3` ★** | `colab` | Dense 27B (`IQ3_XXS`) | `10.4G` | `16384` | `18–23` | Smartest fit for Colab Free `1× T4` |
 | `qwen3-14b` | `colab` | Dense 14B (`Q4_K_M`) | `8.4G` | `32768` | `22–30` | Most reliable Q4 for JSON tool calls |
 | `deepseek-9b` | `colab` | Dense 9B (`Q6_K`) | `7.0G` | `32768` | `32–48` | Very fast multilingual reasoning + tools |
@@ -192,6 +194,8 @@ gpu-router config set require_proxy_auth true
 
 ```bash
 python tests/test_router.py
+# or via uv (recommended on Windows where `python` may open Microsoft Store):
+uv run --no-project --with-editable . tests/test_router.py
 ```
 
 Covers cross-platform `file_lock` concurrency, multi-account Kaggle/Colab selection, `cloudflared` URL rotation parsing, proxy Bearer auth + keep-alive forwarding, TUI latency & navigation, dataset caching staging + per-account scoping, mid-session rotation cancellation, and log-stream PID lifecycle.

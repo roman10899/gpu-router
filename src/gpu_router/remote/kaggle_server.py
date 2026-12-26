@@ -247,8 +247,8 @@ def _emit_cache_event(filename: str, ok: bool, error: str = "", elapsed_s: float
     print("=== END_GPU_ROUTER_CACHE_UPLOADED ===", flush=True)
 
 
-def _upload_one_to_presigned_url(file_path: Path, upload_url: str) -> None:
-    fn = file_path.name
+def _upload_one_to_presigned_url(file_path: Path, upload_url: str, event_key: str = "") -> None:
+    fn = event_key or file_path.name
     size = file_path.stat().st_size
     if size <= 0:
         raise RuntimeError(f"Empty file: {fn}")
@@ -293,7 +293,7 @@ def start_cache_uploads(workdir: Path) -> threading.Thread | None:
     if not upload_urls:
         return None
     models_dir = workdir / "models"
-    tasks: list[tuple[Path, str]] = []
+    tasks: list[tuple[Path, str, str]] = []
     for fn, url in upload_urls.items():
         if not url:
             continue
@@ -305,20 +305,20 @@ def start_cache_uploads(workdir: Path) -> threading.Thread | None:
             with _STATE_LOCK:
                 _RUNTIME["cache_upload_status"][fn] = "skipped_cached"
             continue
-        tasks.append((p, url))
+        tasks.append((p, url, fn))
     if not tasks:
         return None
 
     def _runner() -> None:
-        for p, url in tasks:
+        for p, url, fn in tasks:
             try:
-                _upload_one_to_presigned_url(p, url)
+                _upload_one_to_presigned_url(p, url, event_key=fn)
             except Exception as exc:
                 err = re.sub(r"https?://\S+", "<redacted-url>", str(exc))[:200]
                 with _STATE_LOCK:
-                    _RUNTIME["cache_upload_status"][p.name] = f"failed:{err}"
-                log(f"[cache-upload] ERROR {p.name}: {err}")
-                _emit_cache_event(p.name, ok=False, error=err)
+                    _RUNTIME["cache_upload_status"][fn] = f"failed:{err}"
+                log(f"[cache-upload] ERROR {fn}: {err}")
+                _emit_cache_event(fn, ok=False, error=err)
 
     t = threading.Thread(target=_runner, daemon=True)
     t.start()
@@ -541,6 +541,7 @@ class ControlProxyHandler(BaseHTTPRequestHandler):
                 idle_limit_s = CFG["idle_minutes"] * 60
                 req_count = _RUNTIME["request_count"]
                 active = _RUNTIME["active_requests"]
+            idle_rem = round(max(0.0, idle_limit_s - idle_s), 1) if idle_limit_s > 0 else None
             try:
                 _, _, gpu_lines = get_gpu_info()
             except Exception:
@@ -555,7 +556,8 @@ class ControlProxyHandler(BaseHTTPRequestHandler):
                     "ctx": CFG["ctx"],
                     "uptime_s": round(now - _RUNTIME["started_at"], 1),
                     "idle_s": round(idle_s, 1),
-                    "idle_remaining_s": round(max(0.0, idle_limit_s - idle_s), 1),
+                    "idle_remaining_s": idle_rem,
+                    "idle_disabled": idle_limit_s <= 0,
                     "request_count": req_count,
                     "active_requests": active,
                     "smoke_tps": _RUNTIME["smoke_tps"],

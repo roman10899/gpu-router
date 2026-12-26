@@ -52,8 +52,8 @@ from gpu_router.config import (
     find_kaggle_account,
     load_config,
     load_state,
+    parse_cache_key,
     resolve_openrouter_api_key,
-    save_config,
     update_config,
     update_state,
     validate_account_name,
@@ -64,14 +64,23 @@ from gpu_router.opencode import (
     sync_opencode_context_if_registered,
     unset_opencode_default,
 )
-from gpu_router.platform_utils import find_cli, safe_chmod
+from gpu_router.platform_utils import (
+    PROVIDER_PACKAGES,
+    cli_available,
+    find_cli,
+    install_provider_cli,
+    provider_install_hint,
+    safe_chmod,
+)
 from gpu_router.proxy import (
     PROXY_LOG,
+    cancel_proxy_start_with_message,
     cancel_rotation,
     ensure_proxy_running,
+    get_proxy_status,
     is_proxy_running,
     reload_proxy_config,
-    reset_rotation_cancel,
+    request_proxy_start,
 )
 
 IDLE_PRESETS = [15, 30, 60, 120, 240, 0]
@@ -115,6 +124,11 @@ def _fmt_refresh(iso_str: str) -> str:
 def _add_kaggle_account_interactive() -> tuple[bool, str]:
     print("\n  Add Kaggle Account")
     print("  ──────────────────")
+    k_ok, kbin = cli_available("kaggle")
+    if not k_ok:
+        print(f"  Kaggle CLI is not installed. Run: {provider_install_hint('kaggle')}")
+        input("\n  Enter to go back...")
+        return False, "kaggle CLI missing"
     name = input("  Name (e.g. work, alt2; Enter to cancel): ").strip()
     if not name:
         return False, "cancelled"
@@ -130,12 +144,22 @@ def _add_kaggle_account_interactive() -> tuple[bool, str]:
         input("\n  Enter to go back...")
         return False, f"'{name}' already exists"
     kdir = KAGGLE_ACCOUNTS_DIR / name
+    existed = kdir.exists()
     kdir.mkdir(parents=True, exist_ok=True)
     safe_chmod(kdir, 0o700)
     env = os.environ.copy()
     env["KAGGLE_CONFIG_DIR"] = str(kdir)
-    kbin = find_cli("kaggle")
-    if subprocess.run([kbin, "auth", "login"], env=env).returncode != 0:
+    try:
+        rc = subprocess.run([kbin, "auth", "login"], env=env).returncode
+    except OSError as exc:
+        if not existed and kdir.exists() and not any(kdir.iterdir()):
+            kdir.rmdir()
+        print(f"  ✗ Could not launch Kaggle CLI: {exc}")
+        input("\n  Enter to go back...")
+        return False, "launch failed"
+    if rc != 0:
+        if not existed and kdir.exists() and not any(kdir.iterdir()):
+            kdir.rmdir()
         input("\n  Enter to go back...")
         return False, "login aborted"
     acc = KaggleAccount(name=name, config_dir=str(kdir), priority=100)
@@ -159,6 +183,11 @@ def _add_kaggle_account_interactive() -> tuple[bool, str]:
 def _add_colab_account_interactive() -> tuple[bool, str]:
     print("\n  Add Google Colab Account")
     print("  ────────────────────────")
+    c_ok, _ = cli_available("colab")
+    if not c_ok:
+        print(f"  Colab CLI is not installed. Run: {provider_install_hint('colab')}")
+        input("\n  Enter to go back...")
+        return False, "colab CLI missing"
     print("  Token is stored encrypted in the OS keyring (isolated slot).")
     name = input("  Name (e.g. acc2, work; Enter to cancel): ").strip()
     if not name:
@@ -170,8 +199,7 @@ def _add_colab_account_interactive() -> tuple[bool, str]:
         return False, f"'{name}' already exists"
     try:
         acc, q = login_colab_account(name)
-        cfg.colab_accounts.append(acc)
-        save_config(cfg)
+        update_config(lambda latest: latest.colab_accounts.append(acc))
         msg = "ready" if q.ok else (q.error or "check login")
         print(f"\n  ✓ colab/{name} — {msg}")
     except Exception as exc:
@@ -180,6 +208,85 @@ def _add_colab_account_interactive() -> tuple[bool, str]:
         return False, str(exc)[:40]
     input("\n  Enter to go back...")
     return True, f"added colab/{name}"
+
+
+class InstallScreen(Screen):
+    """One-click installer modal for missing provider CLIs (Kaggle / Colab)."""
+
+    BINDINGS = [Binding("escape", "cancel", "cancel")]
+
+    def __init__(self, provider: str) -> None:
+        super().__init__()
+        self._provider = provider
+        self._installing = False
+        _bin, pkg, label = PROVIDER_PACKAGES[provider]
+        self._pkg = pkg
+        self._label = label
+        self._hint = provider_install_hint(provider)
+
+    def compose(self) -> ComposeResult:
+        with Middle():
+            with Center():
+                with Vertical(classes="box wide"):
+                    yield Static(f"Install {self._label}", classes="heading")
+                    yield Static(
+                        f"'{self._pkg}' is not installed yet.\n"
+                        f"Command: {self._hint}",
+                        id="inst-status",
+                        classes="sub",
+                    )
+                    yield OptionList(id="inst-list")
+                    yield Static("enter install   esc cancel", classes="hints")
+
+    def on_mount(self) -> None:
+        ol = self.query_one("#inst-list", OptionList)
+        ol.add_option(Option(f"⬇  Install {self._label} now", id="do_install"))
+        ol.add_option(Option("×  Cancel", id="cancel"))
+        ol.highlighted = 0
+        ol.focus()
+
+    def action_cancel(self) -> None:
+        if not self._installing:
+            self.app.pop_screen()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        oid = str(event.option.id)
+        if oid == "cancel":
+            self.action_cancel()
+            return
+        if oid == "do_install" and not self._installing:
+            self._installing = True
+            self.query_one("#inst-status", Static).update(
+                f"Installing {self._pkg} via '{self._hint}'…\nPlease wait."
+            )
+            self.query_one("#inst-list", OptionList).disabled = True
+            self._run_install()
+
+    @work(thread=True)
+    def _run_install(self) -> None:
+        ok, msg = install_provider_cli(self._provider)
+        self.app.call_from_thread(self._finish_install, ok, msg)
+
+    def _finish_install(self, ok: bool, msg: str) -> None:
+        self._installing = False
+        if not self.is_mounted:
+            return
+        if ok:
+            self.app.toast(f"✓ {msg}")  # type: ignore[attr-defined]
+            self.app.pop_screen()
+            # Refresh previous screen (e.g. AccountsScreen) if it exposes _paint / _refresh
+            cur = self.app.screen
+            if hasattr(cur, "_paint"):
+                cur._paint()  # type: ignore[attr-defined]
+            if hasattr(cur, "_refresh"):
+                cur._refresh()  # type: ignore[attr-defined]
+        else:
+            self.query_one("#inst-status", Static).update(
+                f"✗ {msg}\nManual command: {self._hint}"
+            )
+            ol = self.query_one("#inst-list", OptionList)
+            ol.disabled = False
+            ol.focus()
 
 
 class ModelsScreen(Screen):
@@ -218,13 +325,17 @@ class ModelsScreen(Screen):
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         key = str(event.option.id)
         prof = get_model(key)
-        cfg = load_config()
+
+        def _apply(c) -> None:
+            if prof.tier == "kaggle":
+                c.default_kaggle_model = key
+            elif prof.tier == "colab":
+                c.default_colab_model = key
+
+        updated = update_config(_apply)
         if prof.tier == "kaggle":
-            cfg.default_kaggle_model = key
-            sync_opencode_context_if_registered(cfg, prof.default_ctx)
-        elif prof.tier == "colab":
-            cfg.default_colab_model = key
-        save_config(cfg)
+            sync_opencode_context_if_registered(updated, prof.default_ctx)
+        reload_proxy_config(updated)
         self._populate()
         self.app.toast(f"{prof.tier} → {key}")  # type: ignore[attr-defined]
 
@@ -301,8 +412,14 @@ class AccountsScreen(Screen):
 
         or_ready = bool(cfg.openrouter_enabled and resolve_openrouter_api_key(cfg))
         ol.add_option(Option(f"   openrouter       :free          {'ready' if or_ready else 'no key'}", id="or_info"))
-        ol.add_option(Option("+  Add Kaggle account", id="add_kaggle"))
-        ol.add_option(Option("+  Add Colab account", id="add_colab"))
+        k_ok, _ = cli_available("kaggle")
+        c_ok, _ = cli_available("colab")
+        ol.add_option(Option("+  Add Kaggle account" if k_ok else "⬇  Add Kaggle account (install CLI)", id="add_kaggle"))
+        ol.add_option(Option("+  Add Colab account" if c_ok else "⬇  Add Colab account (install CLI)", id="add_colab"))
+        if not k_ok:
+            ol.add_option(Option(f"⬇  Install Kaggle CLI  ({provider_install_hint('kaggle')})", id="install_kaggle"))
+        if not c_ok:
+            ol.add_option(Option(f"⬇  Install Colab CLI   ({provider_install_hint('colab')})", id="install_colab"))
         strat_label = STRATEGY_LABELS.get(cfg.kaggle_selection_strategy, cfg.kaggle_selection_strategy)
         ol.add_option(Option(f"⇄  Kaggle strategy: {strat_label}", id="cycle_strategy"))
         ol.highlighted = min(prev, ol.option_count - 1)
@@ -342,56 +459,85 @@ class AccountsScreen(Screen):
             self.query_one("#acc-summary", Static).update(f"press x again within 4s to delete '{name}'")
             return
         self._pending_delete = None
-        cfg = load_config()
         if oid.startswith("ktoggle:"):
             name = oid.split(":", 1)[1]
-            cfg.kaggle_accounts = [a for a in cfg.kaggle_accounts if a.name != name]
-            save_config(cfg)
+
+            def _del_k(c) -> None:
+                c.kaggle_accounts = [a for a in c.kaggle_accounts if a.name != name]
+                for ck in [k for k in c.kaggle_dataset_cache if parse_cache_key(k)[0] == name]:
+                    del c.kaggle_dataset_cache[ck]
+
+            updated = update_config(_del_k)
+            reload_proxy_config(updated)
             self._paint()
         elif oid.startswith("ctoggle:"):
             name = oid.split(":", 1)[1]
-            cfg.colab_accounts = [a for a in cfg.colab_accounts if a.name != name]
-            save_config(cfg)
+
+            def _del_c(c) -> None:
+                c.colab_accounts = [a for a in c.colab_accounts if a.name != name]
+
+            updated = update_config(_del_c)
+            reload_proxy_config(updated)
             self._paint()
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         oid = str(event.option.id)
+        if oid == "install_kaggle":
+            self.app.push_screen(InstallScreen("kaggle"))
+            return
+        if oid == "install_colab":
+            self.app.push_screen(InstallScreen("colab"))
+            return
         if oid == "add_kaggle":
+            if not cli_available("kaggle")[0]:
+                self.app.push_screen(InstallScreen("kaggle"))
+                return
             with self.app.suspend():
                 _ok, msg = _add_kaggle_account_interactive()
             self.app.toast(msg)  # type: ignore[attr-defined]
             self._paint()
             self._refresh()
         elif oid == "add_colab":
+            if not cli_available("colab")[0]:
+                self.app.push_screen(InstallScreen("colab"))
+                return
             with self.app.suspend():
                 _ok, msg = _add_colab_account_interactive()
             self.app.toast(msg)  # type: ignore[attr-defined]
             self._paint()
             self._refresh()
         elif oid == "cycle_strategy":
-            cfg = load_config()
-            idx = STRATEGIES.index(cfg.kaggle_selection_strategy)
-            cfg.kaggle_selection_strategy = STRATEGIES[(idx + 1) % len(STRATEGIES)]  # type: ignore[assignment]
-            save_config(cfg)
+            def _cycle_s(c) -> None:
+                idx = STRATEGIES.index(c.kaggle_selection_strategy)
+                c.kaggle_selection_strategy = STRATEGIES[(idx + 1) % len(STRATEGIES)]  # type: ignore[assignment]
+
+            updated = update_config(_cycle_s)
+            reload_proxy_config(updated)
             self._paint()
         elif oid.startswith("ktoggle:"):
             name = oid.split(":", 1)[1]
-            cfg = load_config()
-            acc = find_kaggle_account(cfg, name)
-            if acc:
-                acc.enabled = not acc.enabled
-                acc.cooldown_until = 0.0
-                save_config(cfg)
-                self._paint()
+
+            def _tog_k(c) -> None:
+                acc = find_kaggle_account(c, name)
+                if acc:
+                    acc.enabled = not acc.enabled
+                    acc.cooldown_until = 0.0
+
+            updated = update_config(_tog_k)
+            reload_proxy_config(updated)
+            self._paint()
         elif oid.startswith("ctoggle:"):
             name = oid.split(":", 1)[1]
-            cfg = load_config()
-            acc = find_colab_account(cfg, name)
-            if acc:
-                acc.enabled = not acc.enabled
-                acc.cooldown_until = 0.0
-                save_config(cfg)
-                self._paint()
+
+            def _tog_c(c) -> None:
+                acc = find_colab_account(c, name)
+                if acc:
+                    acc.enabled = not acc.enabled
+                    acc.cooldown_until = 0.0
+
+            updated = update_config(_tog_c)
+            reload_proxy_config(updated)
+            self._paint()
 
 
 class LogsScreen(Screen):
@@ -630,8 +776,11 @@ class GpuRouterApp(App):
         self._remote_status: dict | None = None
         self._busy = False
         self._starting = False
+        self._last_start_err = ""
         self._refreshing = False
-        self._start_cancel = threading.Event()
+        st0 = load_state()
+        if st0.active is None and st0.pending is not None:
+            self._starting = True
 
     def compose(self) -> ComposeResult:
         with Middle():
@@ -647,8 +796,40 @@ class GpuRouterApp(App):
     def on_mount(self) -> None:
         self._paint_home()
         self.query_one("#menu", OptionList).focus()
+        # Poll proxy status gently while a background startup is active
+        self.set_interval(2.0, self._poll_pending_tick)
         # Boot proxy & refresh quotas strictly off the UI thread
         self._boot_worker()
+
+    def _poll_pending_tick(self) -> None:
+        st = load_state()
+        if self._starting or (st.active is None and st.pending is not None):
+            self._poll_proxy_status_worker()
+
+    @work(thread=True)
+    def _poll_proxy_status_worker(self) -> None:
+        cfg = load_config()
+        pstat = get_proxy_status(cfg)
+        if pstat is None:
+            return
+        self.call_from_thread(self._apply_proxy_status, pstat)
+
+    def _apply_proxy_status(self, pstat: dict) -> None:
+        was_starting = self._starting
+        now_starting = bool(pstat.get("starting")) or (pstat.get("pending") is not None)
+        self._proxy_ok = bool(pstat.get("ok"))
+        self._starting = now_starting
+        err = str(pstat.get("start_error") or "")
+        if was_starting and not now_starting:
+            if pstat.get("active") is not None:
+                self._last_start_err = ""
+                self.toast("ready: " + str((pstat["active"] or {}).get("model_alias", "GPU")))
+                self._refresh_worker()
+                return
+            if err and err != self._last_start_err:
+                self._last_start_err = err
+                self.toast(err[:56])
+        self._paint_home()
 
     def toast(self, msg: str) -> None:
         try:
@@ -673,9 +854,23 @@ class GpuRouterApp(App):
         st = load_state()
         oc = self._oc
         active = st.active
+        pending = st.pending
 
         t = Text()
-        if active is None:
+        if active is None and (pending is not None or self._starting):
+            t.append("◐ ", style="#fab283")
+            if pending is not None:
+                who = pending.provider + (f"/{pending.account_name}" if pending.account_name else "")
+                phase_lbl = pending.phase.upper()
+                elapsed = _fmt_dur(time.time() - pending.started_at) if pending.started_at else ""
+                t.append(f"{who}  ·  {phase_lbl}", style="bold #fab283")
+                if elapsed:
+                    t.append(f"  ·  {elapsed}", style="#a3a3a3")
+                if pending.message:
+                    t.append(f"\n         {pending.message[:46]}", style="#737373")
+            else:
+                t.append("starting in background…", style="bold #fab283")
+        elif active is None:
             t.append("○ ", style="#525252")
             t.append("offline", style="#a3a3a3")
             if self._proxy_ok is True:
@@ -688,7 +883,11 @@ class GpuRouterApp(App):
             who = active.provider + (f"/{active.account_name}" if active.account_name else "")
             t.append(f"{who}  ·  {active.model_alias}", style="bold #e5e5e5")
             if self._remote_status:
-                t.append(f"  ·  {_fmt_dur(self._remote_status.get('idle_remaining_s', 0))}", style="#fab283")
+                idle_rem = self._remote_status.get("idle_remaining_s")
+                if idle_rem is None or self._remote_status.get("idle_disabled"):
+                    t.append("  ·  manual stop", style="#737373")
+                else:
+                    t.append(f"  ·  {_fmt_dur(idle_rem)}", style="#fab283")
         t.append("\n")
 
         if self._kaggle_rem is not None:
@@ -711,7 +910,7 @@ class GpuRouterApp(App):
 
         prev = menu.highlighted or 0
         menu.clear_options()
-        if active is None and self._starting:
+        if active is None and (self._starting or pending is not None):
             menu.add_option(Option("■  Cancel         startup", id="stop"))
         elif active is None:
             menu.add_option(Option(f"▸  Start          {cfg.default_kaggle_model}", id="start"))
@@ -726,6 +925,8 @@ class GpuRouterApp(App):
             menu.add_option(Option("⚡ OpenCode       set as default model", id="oc_toggle"))
         menu.add_option(Option("⌘  Open           opencode", id="oc_open"))
         menu.add_option(Option("≡  Logs           view tail", id="logs"))
+        if not cli_available("kaggle")[0]:
+            menu.add_option(Option("⬇  Install        kaggle CLI (required)", id="install_kaggle"))
         menu.add_option(Option("?  Help           keys & commands", id="help"))
         menu.add_option(Option("×  Quit", id="quit"))
         menu.highlighted = min(prev, menu.option_count - 1)
@@ -753,12 +954,22 @@ class GpuRouterApp(App):
                 register_opencode_provider(cfg, set_default=True)
                 self.toast("opencode → gpu-router/uncensored set as default")
         elif oid == "oc_open":
+            oc_ok, oc_bin = cli_available("opencode")
+            if not oc_ok:
+                self.toast("opencode not installed (https://opencode.ai)")
+                return
             register_opencode_provider(load_config(), set_default=True)
-            with self.suspend():
-                subprocess.run([find_cli("opencode")])
+            try:
+                with self.suspend():
+                    subprocess.run([oc_bin])
+            except (FileNotFoundError, OSError) as exc:
+                self.toast(f"failed to launch opencode: {exc}")
+                return
             self._cfg = load_config()
             self._oc = get_opencode_status(self._cfg)
             self._paint_home()
+        elif oid == "install_kaggle":
+            self.push_screen(InstallScreen("kaggle"))
         elif oid == "logs":
             self.push_screen(LogsScreen())
         elif oid == "help":
@@ -815,104 +1026,44 @@ class GpuRouterApp(App):
         self._paint_home()
 
     def _start_auto(self) -> None:
-        if self._busy:
-            self.toast("already starting…")
+        st = load_state()
+        if self._starting or (st.active is None and st.pending is not None):
+            self.toast("already starting in background…")
             return
-        self._start_cancel.clear()
+        self._starting = True
+        self._last_start_err = ""
         self._start_worker()
 
     @work(thread=True)
     def _start_worker(self) -> None:
-        self._busy = True
-        self._starting = True
         cfg = load_config()
         try:
-            cancel_rotation(cfg)
-            # 1. Try all Kaggle accounts
-            k_model: ModelProfile = get_model(cfg.default_kaggle_model)
-            tried_k: set[str] = set()
-            while not self._start_cancel.is_set():
-                acc, _q = select_best_account(cfg, exclude_names=tried_k)
-                if acc is None:
-                    break
-                tried_k.add(acc.name)
-                try:
-                    self.call_from_thread(self.toast, f"kaggle/{acc.name} · {k_model.key}…")
-                    upstream = start_kaggle(
-                        cfg,
-                        acc,
-                        k_model,
-                        on_progress=lambda m: self.call_from_thread(self.toast, m[:50]),
-                        cancel_event=self._start_cancel,
-                    )
-                    update_state(lambda s: setattr(s, "active", upstream))
-                    reset_rotation_cancel(cfg)
-                    sync_opencode_context_if_registered(cfg, upstream.ctx)
-                    self.call_from_thread(self.toast, f"ready: {upstream.model_alias}")
-                    return
-                except StartCancelled:
-                    self.call_from_thread(self.toast, "startup cancelled")
-                    return
-                except Exception as exc:
-                    err_s = str(exc)[:200]
-                    cd_ts = time.time() + 300
-
-                    def _mark_k(latest, _name: str = acc.name, _err: str = err_s, _cd: float = cd_ts) -> None:
-                        a = find_kaggle_account(latest, _name)
-                        if a:
-                            a.cooldown_until = _cd
-                            a.last_error = _err
-
-                    update_config(_mark_k)
-                    self.call_from_thread(self.toast, f"kaggle/{acc.name} failed, trying next…")
-
-            if self._start_cancel.is_set():
-                self.call_from_thread(self.toast, "startup cancelled")
+            if not ensure_proxy_running(cfg):
+                self._starting = False
+                self.call_from_thread(self.toast, "failed to start local proxy")
                 return
-
-            # 2. Fallback to Colab Free accounts pool
-            c_model: ModelProfile = get_model(cfg.default_colab_model)
-            tried_c: set[str] = set()
-            while not self._start_cancel.is_set():
-                cacc = select_best_colab_account(cfg, exclude_names=tried_c)
-                if cacc is None:
-                    break
-                tried_c.add(cacc.name)
-                try:
-                    self.call_from_thread(self.toast, f"colab/{cacc.name} · {c_model.key}…")
-                    upstream = start_colab(
-                        cfg,
-                        c_model,
-                        account=cacc,
-                        on_progress=lambda m: self.call_from_thread(self.toast, m[:50]),
-                    )
-                    update_state(lambda s: setattr(s, "active", upstream))
-                    reset_rotation_cancel(cfg)
-                    sync_opencode_context_if_registered(cfg, upstream.ctx)
-                    self.call_from_thread(self.toast, f"ready: colab/{cacc.name}")
-                    return
-                except Exception as exc:
-                    err_s = str(exc)[:200]
-                    cd_ts = time.time() + 300
-
-                    def _mark_c(latest, _name: str = cacc.name, _err: str = err_s, _cd: float = cd_ts) -> None:
-                        a = find_colab_account(latest, _name)
-                        if a:
-                            a.cooldown_until = _cd
-                            a.last_error = _err
-
-                    update_config(_mark_c)
-                    self.call_from_thread(self.toast, f"colab/{cacc.name} failed…")
-
-            self.call_from_thread(self.toast, "no GPUs available (OpenRouter fallback active)")
-        finally:
-            self._busy = False
+            resp = request_proxy_start(cfg, resume=True)
+            if not resp:
+                self._starting = False
+                self.call_from_thread(self.toast, "proxy rejected start request")
+                return
+            if resp.get("resumed"):
+                self.call_from_thread(self.toast, "resumed pending startup (safe to close TUI)")
+            elif resp.get("already_starting"):
+                self.call_from_thread(self.toast, "already starting in background")
+            else:
+                self.call_from_thread(self.toast, "starting in background (safe to close TUI)")
+            pstat = get_proxy_status(cfg)
+            if pstat:
+                self.call_from_thread(self._apply_proxy_status, pstat)
+        except Exception as exc:
             self._starting = False
-            self._refresh_worker()
+            self.call_from_thread(self.toast, f"start error: {str(exc)[:40]}")
 
     def _stop_active(self) -> None:
-        if self._starting:
-            self._start_cancel.set()
+        st = load_state()
+        if self._starting or (st.active is None and st.pending is not None):
+            self._cancel_pending_worker()
             self.toast("cancelling startup…")
             return
         if self._busy:
@@ -921,23 +1072,43 @@ class GpuRouterApp(App):
         self._stop_worker()
 
     @work(thread=True)
+    def _cancel_pending_worker(self) -> None:
+        cfg = load_config()
+        was_starting, msg = cancel_proxy_start_with_message(cfg)
+        if msg:
+            self._starting = False
+            self.call_from_thread(self.toast, msg[:56])
+        elif was_starting:
+            # Keep _starting=True briefly so the 2s poll captures the exact delete/shutdown message
+            self.call_from_thread(self.toast, "stopping remote kernel…")
+        else:
+            self._starting = False
+            self.call_from_thread(self.toast, "startup cancelled")
+
+    @work(thread=True)
     def _stop_worker(self) -> None:
         self._busy = True
         cfg = load_config()
         st = load_state()
         try:
             was_rotating = cancel_rotation(cfg)
+            was_starting, cancel_msg = cancel_proxy_start_with_message(cfg)
             active = st.active
             if active is None:
                 if was_rotating:
                     self.call_from_thread(self.toast, "rotation cancelled")
+                elif cancel_msg:
+                    self._starting = False
+                    self.call_from_thread(self.toast, cancel_msg[:56])
+                elif was_starting:
+                    self.call_from_thread(self.toast, "stopping remote kernel…")
                 return
             self.call_from_thread(self.toast, "stopping…")
             if active.provider == "kaggle":
                 stop_kaggle_remote(active)
             elif active.provider == "colab":
                 stop_colab(cfg, active=active)
-            update_state(lambda s: setattr(s, "active", None))
+            update_state(lambda s: (setattr(s, "active", None), setattr(s, "pending", None)))
             self._remote_status = None
             self.call_from_thread(self.toast, "stopped" + (" (rotation cancelled)" if was_rotating else ""))
         finally:

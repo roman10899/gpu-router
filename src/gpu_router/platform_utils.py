@@ -18,6 +18,19 @@ IS_WINDOWS = sys.platform == "win32"
 IS_MACOS = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
 
+
+def configure_stdio_utf8() -> None:
+    """Reconfigure stdout/stderr to UTF-8 on Windows to avoid cp1251/cp866 crashes."""
+    if not IS_WINDOWS:
+        return
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
 _DOH_CACHE: dict[str, tuple[str, float]] = {}
 _DOH_LOCK = threading.Lock()
 
@@ -160,6 +173,33 @@ def is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if IS_WINDOWS:
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            ERROR_ACCESS_DENIED = 5
+            kernel32 = ctypes.windll.kernel32
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return ctypes.GetLastError() == ERROR_ACCESS_DENIED
+            try:
+                code = wintypes.DWORD()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return False
+                return code.value == STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            pass
         import csv
         import io
 
@@ -168,7 +208,10 @@ def is_pid_alive(pid: int) -> bool:
                 ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5,
+                **no_window_kwargs(),
             )
             if res.returncode != 0:
                 return False
@@ -191,7 +234,12 @@ def terminate_pid(pid: int) -> None:
     if pid <= 0:
         return
     if IS_WINDOWS:
-        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=5)
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            timeout=5,
+            **no_window_kwargs(),
+        )
         return
     try:
         os.kill(pid, signal.SIGTERM)
@@ -199,14 +247,43 @@ def terminate_pid(pid: int) -> None:
         pass
 
 
-def spawn_detached_kwargs() -> dict:
-    """Return Popen keyword arguments to detach a background child process on any OS."""
+def no_window_kwargs() -> dict:
+    """Return Popen/run kwargs that suppress flashing console windows on Windows."""
     if IS_WINDOWS:
-        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
+def spawn_detached_kwargs() -> dict:
+    """Return Popen keyword arguments to detach a background child process on any OS.
+
+    On Windows we use CREATE_NO_WINDOW instead of DETACHED_PROCESS so the daemon
+    gets a hidden console rather than spawning visible console windows for every
+    child CLI (`ssh.exe`, `colab.exe`, `kaggle.exe`, `taskkill.exe`).
+    """
+    if IS_WINDOWS:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
             subprocess, "CREATE_NEW_PROCESS_GROUP", 0
         )
         return {"creationflags": flags, "close_fds": True}
     return {"start_new_session": True}
+
+
+def popen_detached(cmd: list[str], **kwargs) -> subprocess.Popen:
+    """Launch a detached background process, breaking away from Windows Job Objects when allowed."""
+    d_kwargs = spawn_detached_kwargs()
+    if IS_WINDOWS:
+        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+        try:
+            return subprocess.Popen(
+                cmd,
+                **kwargs,
+                creationflags=d_kwargs.get("creationflags", 0) | breakaway,
+                close_fds=True,
+            )
+        except OSError:
+            pass
+    return subprocess.Popen(cmd, **kwargs, **d_kwargs)
 
 
 def find_cli(name: str) -> str:
@@ -231,6 +308,81 @@ def find_cli(name: str) -> str:
     return name
 
 
+PROVIDER_PACKAGES: dict[str, tuple[str, str, str]] = {
+    # provider -> (cli_binary, pip_package_name, display_label)
+    "kaggle": ("kaggle", "kaggle", "Kaggle CLI"),
+    "colab": ("colab", "google-colab-cli", "Google Colab CLI"),
+}
+
+
+def cli_available(name: str) -> tuple[bool, str]:
+    """Check whether a CLI binary exists in PATH or common uv/pip user bin dirs."""
+    resolved = find_cli(name)
+    exists = bool(shutil.which(resolved) or Path(resolved).exists())
+    return exists, resolved
+
+
+def provider_install_command(provider: str) -> list[str] | None:
+    """Return a user-space install command for a provider CLI (prefers uv, then pipx)."""
+    info = PROVIDER_PACKAGES.get(provider)
+    if not info:
+        return None
+    _bin_name, pkg_name, _label = info
+    uv_ok, uv_bin = cli_available("uv")
+    if uv_ok:
+        return [uv_bin, "tool", "install", pkg_name]
+    pipx_ok, pipx_bin = cli_available("pipx")
+    if pipx_ok:
+        return [pipx_bin, "install", pkg_name]
+    return None
+
+
+def provider_install_hint(provider: str) -> str:
+    """Human-readable install command hint for a missing provider CLI."""
+    info = PROVIDER_PACKAGES.get(provider)
+    if not info:
+        return ""
+    _bin_name, pkg_name, _label = info
+    cmd = provider_install_command(provider)
+    if cmd:
+        return " ".join([Path(cmd[0]).stem, *cmd[1:]])
+    return f"uv tool install {pkg_name}"
+
+
+def install_provider_cli(provider: str, timeout: int = 300) -> tuple[bool, str]:
+    """Install a provider CLI via uv tool / pipx cleanly and report status."""
+    info = PROVIDER_PACKAGES.get(provider)
+    if not info:
+        return False, f"Unknown provider: {provider}"
+    bin_name, pkg_name, label = info
+    cmd = provider_install_command(provider)
+    if cmd is None:
+        return False, f"Neither 'uv' nor 'pipx' was found. Install manually: uv tool install {pkg_name}"
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            **no_window_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"Timed out installing {label} ({pkg_name})"
+    except OSError as exc:
+        return False, f"Failed to run installer: {exc}"
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout).strip().splitlines()
+        tail = err[-1][:140] if err else f"exit code {res.returncode}"
+        return False, f"Install failed ({tail})"
+    ok, resolved = cli_available(bin_name)
+    if ok:
+        return True, f"Installed {label} ({resolved})"
+    return True, f"Installed {label}; restart terminal if not in PATH"
+
+
 def keyring_get(service: str, account: str) -> str | None:
     """Read a secret from the OS keyring (SecretService/KWallet, macOS Keychain, Windows Locker)."""
     try:
@@ -248,6 +400,8 @@ def keyring_get(service: str, account: str) -> str | None:
                 ["secret-tool", "lookup", "service", service, "username", account],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
             )
             if res.returncode == 0 and res.stdout.strip():
@@ -278,6 +432,8 @@ def keyring_set(service: str, account: str, value: str, label: str = "") -> bool
                 input=value,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
             )
             return res.returncode == 0
@@ -301,6 +457,8 @@ def keyring_delete(service: str, account: str) -> None:
                 ["secret-tool", "clear", "service", service, "username", account],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
             )
         except Exception:

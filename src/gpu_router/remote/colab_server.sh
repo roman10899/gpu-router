@@ -110,6 +110,13 @@ if ! curl -sf "http://127.0.0.1:${LLAMA_PORT}/health" >/dev/null 2>&1; then
   exit 1
 fi
 
+echo "[colab] Warming up CUDA kernels (1 token)..."
+curl -sf --max-time 180 "http://127.0.0.1:${LLAMA_PORT}/v1/chat/completions" \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer ${API_KEY}" \
+  -d "{\"model\":\"${MODEL_ALIAS}\",\"messages\":[{\"role\":\"user\",\"content\":\"ok\"}],\"max_tokens\":1,\"temperature\":0}" \
+  >/dev/null 2>&1 || true
+
 # Start lightweight control + idle-watchdog proxy on 127.0.0.1:8090
 cat > "$WORKDIR/colab_control_proxy.py" <<'PY'
 import hmac, http.client, json, os, signal, sys, threading, time
@@ -139,19 +146,22 @@ class H(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
     def _fwd(self):
-        if self.path == "/__control/status" and self.command == "GET":
+        route = self.path.split("?", 1)[0]
+        if route == "/__control/status" and self.command == "GET":
             if not self._auth(): return self._json(401, {"error": "unauthorized"})
             now = time.time()
             with LOCK:
                 idle_s = max(0.0, now - ST["last_req"])
+                idle_rem = round(max(0.0, IDLE_MIN * 60 - idle_s), 1) if IDLE_MIN > 0 else None
                 return self._json(200, {
                     "ok": True, "model": MODEL_ALIAS, "ctx": CTX,
                     "uptime_s": round(now - ST["started_at"], 1),
                     "idle_s": round(idle_s, 1),
-                    "idle_remaining_s": round(max(0.0, IDLE_MIN * 60 - idle_s), 1),
+                    "idle_remaining_s": idle_rem,
+                    "idle_disabled": IDLE_MIN <= 0,
                     "request_count": ST["reqs"], "active_requests": ST["active"],
                 })
-        if self.path == "/__control/shutdown" and self.command == "POST":
+        if route == "/__control/shutdown" and self.command == "POST":
             if not self._auth(): return self._json(401, {"error": "unauthorized"})
             self._json(200, {"ok": True, "status": "shutting_down"})
             STOP.set()
