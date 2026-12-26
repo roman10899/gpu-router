@@ -2,11 +2,15 @@
 
 All notable changes to `gpubindr` (formerly `gpu-router`) are documented in this file.
 
-## [Unreleased]
+## [0.1.4] - 2026-12-26
 
 ### Changed
 - Renamed package, CLI, and repository from `gpu-router` to `gpubindr`. Backwards compatibility is preserved for the `gpu-router` CLI alias, existing `gpu-router` config directories, `GPU_ROUTER_HOME`, OS keyring service (`gpu-router-colab`), and OpenCode provider ID (`gpu-router`).
-- Modularized internals (`logging_utils.py`, `proxy_client.py`, `tui_screens.py`, `kaggle_cache.py`, `cli_admin.py`), added dead Colab session detection, `gpubindr setup` wizard, animated TUI demo (`assets/demo.gif`), and split pytest suite.
+- Modularized internals (`logging_utils.py`, `proxy_client.py`, `tui_screens.py`, `kaggle_cache.py`, `cli_admin.py`), added dead Colab session detection, `gpubindr setup` wizard, animated TUI demo (`assets/demo.gif`), and split pytest suite (29 tests).
+
+### Fixed
+- Prevented Colab tunnel health watcher from respawning `colab ssh --proxy-mode` (which auto-creates a stray CPU runtime) during `gpubindr down` by clearing matching `state.active` before stopping the tunnel and guarding `ensure_colab_tunnel_running()`.
+- Verified live `deepseek-9b` (`deepseek-v4-pro-qwen3.5-9b-heretic`, `ctx=32768`) on Colab Free T4 via the local `gpubindr` proxy (`0.67s` TTFT, `29.42 tok/s` SSE decode, `3.56s` tool call) and clean teardown.
 
 ## [0.1.3] - 2026-12-26
 
