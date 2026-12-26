@@ -211,6 +211,8 @@ def help_cmd() -> None:
     body.append("  gpu-router switch <kaggle|colab|openrouter>\n")
     body.append("  gpu-router status                       live status, tok/s, idle timer\n")
     body.append("  gpu-router quota                        quotas across all accounts\n")
+    body.append("  gpu-router doctor                       check CLIs, auth, DNS/DoH, OpenCode\n")
+    body.append("  gpu-router env                          print OpenAI URL/key exports\n")
     body.append("  gpu-router models                       uncensored models catalog\n")
     body.append("  gpu-router logs [--proxy] [-n 80]       tail logs\n\n")
 
@@ -236,28 +238,150 @@ def help_cmd() -> None:
 
 
 @app.command()
+def env() -> None:
+    """Print OpenAI-compatible base URL, model, and API key exports for any client."""
+    cfg = load_config()
+    base = f"http://{cfg.proxy_host}:{cfg.proxy_port}/v1"
+    key = cfg.proxy_api_key if cfg.require_proxy_auth else "sk-local"
+    from gpu_router.platform_utils import IS_WINDOWS
+
+    if IS_WINDOWS:
+        console.print(f"$env:OPENAI_BASE_URL = \"{base}\"")
+        console.print(f"$env:OPENAI_API_KEY = \"{key}\"")
+        console.print(f"$env:OPENAI_MODEL = \"{cfg.virtual_model_name}\"")
+    else:
+        console.print(f"export OPENAI_BASE_URL={base}")
+        console.print(f"export OPENAI_API_KEY={key}")
+        console.print(f"export OPENAI_MODEL={cfg.virtual_model_name}")
+    console.print(f"[dim]# OpenAI client base_url={base} model={cfg.virtual_model_name}[/dim]")
+
+
+@app.command()
+def doctor() -> None:
+    """Diagnose local CLIs, auth tokens, DNS/DoH, proxy health, and OpenCode config."""
+    import shutil
+    from datetime import datetime, timezone
+    import httpx
+    from gpu_router.backends.kaggle_backend import ensure_fresh_kaggle_token
+    from gpu_router.opencode import get_opencode_status
+    from gpu_router.platform_utils import keyring_get
+
+    cfg = load_config()
+    rows: list[tuple[str, str, str]] = []
+
+    # 1. Proxy
+    p_ok = is_proxy_running(cfg)
+    rows.append(("Local proxy", "[green]OK[/green]" if p_ok else "[yellow]OFFLINE[/yellow]", f"http://{cfg.proxy_host}:{cfg.proxy_port}/v1"))
+
+    # 2. Kaggle CLI + accounts
+    kbin = find_cli("kaggle")
+    k_exists = shutil.which(kbin) is not None or Path(kbin).exists()
+    rows.append(("Kaggle CLI", "[green]OK[/green]" if k_exists else "[red]MISSING[/red]", kbin if k_exists else "uv tool install kaggle"))
+    for acc in cfg.kaggle_accounts:
+        if k_exists:
+            ensure_fresh_kaggle_token(acc)
+        creds = Path(acc.config_dir).expanduser() / "credentials.json"
+        if creds.exists():
+            import json as _json
+            try:
+                exp_s = _json.loads(creds.read_text(encoding="utf-8")).get("access_token_expiration", "")
+                exp = datetime.fromisoformat(exp_s.replace("Z", "+00:00"))
+                if exp.tzinfo is None:
+                    exp = exp.replace(tzinfo=timezone.utc)
+                mins = int((exp - datetime.now(timezone.utc)).total_seconds() // 60)
+                st = "[green]OK[/green]" if mins > 0 else "[red]EXPIRED[/red]"
+                rows.append((f"  kaggle/{acc.name}", st, f"{acc.username or '?'} · token {mins}m left"))
+            except Exception as exc:
+                rows.append((f"  kaggle/{acc.name}", "[red]ERR[/red]", str(exc)[:45]))
+        elif (Path(acc.config_dir).expanduser() / "kaggle.json").exists():
+            rows.append((f"  kaggle/{acc.name}", "[green]OK[/green]", f"{acc.username or '?'} · kaggle.json"))
+        else:
+            rows.append((f"  kaggle/{acc.name}", "[yellow]AUTH[/yellow]", "run: kaggle auth login"))
+
+    # 3. Colab CLI + ssh + keyring
+    cbin = find_cli("colab")
+    c_exists = shutil.which(cbin) is not None or Path(cbin).exists()
+    rows.append(("Colab CLI", "[green]OK[/green]" if c_exists else "[dim]not installed[/dim]", cbin if c_exists else "optional: uv tool install google-colab-cli"))
+    ssh_bin = find_cli("ssh")
+    ssh_exists = shutil.which(ssh_bin) is not None or Path(ssh_bin).exists()
+    rows.append(("OpenSSH", "[green]OK[/green]" if ssh_exists else "[yellow]MISSING[/yellow]", ssh_bin if ssh_exists else "needed only for Colab"))
+    has_kr = bool(keyring_get("google-colab-cli", "oauth_token") or keyring_get("gpu-router-colab", "__active_account__"))
+    rows.append(("Colab keyring", "[green]OK[/green]" if has_kr else "[dim]no token[/dim]", "run: gpu-router account add colab default"))
+
+    # 4. Cloudflare DoH fallback reachability
+    try:
+        r = httpx.get(
+            "https://cloudflare-dns.com/dns-query",
+            params={"name": "cloudflare.com", "type": "A"},
+            headers={"accept": "application/dns-json"},
+            timeout=4.0,
+        )
+        doh_ok = r.status_code == 200
+    except Exception:
+        doh_ok = False
+    rows.append(("Cloudflare DoH", "[green]OK[/green]" if doh_ok else "[yellow]FAIL[/yellow]", "trycloudflare.com DNS bypass"))
+
+    # 5. OpenRouter fallback key (live 401 check via /models or /auth/key)
+    or_key = resolve_openrouter_api_key(cfg)
+    if not or_key:
+        rows.append(("OpenRouter key", "[dim]unset[/dim]", "optional :free fallback"))
+    else:
+        try:
+            or_base = cfg.openrouter_base_url.rstrip("/")
+            if not or_base.endswith("/v1"):
+                or_base = f"{or_base}/v1"
+            kr = httpx.get(
+                f"{or_base}/auth/key",
+                headers={"Authorization": f"Bearer {or_key}"},
+                timeout=5.0,
+            )
+            if kr.status_code == 200:
+                rows.append(("OpenRouter key", "[green]OK[/green]", cfg.openrouter_model))
+            else:
+                rows.append(("OpenRouter key", f"[red]HTTP {kr.status_code}[/red]", "expired/invalid key in OpenCode config"))
+        except Exception as exc:
+            rows.append(("OpenRouter key", "[yellow]ERR[/yellow]", str(exc)[:45]))
+
+    # 6. OpenCode integration
+    oc = get_opencode_status(cfg)
+    oc_lbl = "[green]DEFAULT[/green]" if oc["is_default"] else ("[cyan]REGISTERED[/cyan]" if oc["registered"] else "[dim]not linked[/dim]")
+    rows.append(("OpenCode", oc_lbl, str(oc["path"])))
+
+    # 7. Dataset caches
+    cache_cnt = len(cfg.kaggle_dataset_cache)
+    rows.append(("Dataset cache", "[green]OK[/green]" if cache_cnt else "[dim]none[/dim]", f"{cache_cnt} linked"))
+
+    tbl = Table(title=f"gpu-router v{__version__} doctor")
+    tbl.add_column("Check", style="bold", no_wrap=True)
+    tbl.add_column("Status", no_wrap=True)
+    tbl.add_column("Details", overflow="fold")
+    for name, status, detail in rows:
+        tbl.add_row(name, status, detail)
+    console.print(tbl)
+
+
+@app.command()
 def models() -> None:
     """List verified uncensored GGUF models for Kaggle 2xT4 and Colab Free 1xT4."""
     tbl = Table(title="Verified Uncensored Models", show_lines=False)
-    tbl.add_column("Key", style="bold cyan", no_wrap=True)
+    tbl.add_column("Key", style="bold cyan", overflow="fold")
     tbl.add_column("Tier", style="magenta", no_wrap=True)
-    tbl.add_column("Arch", no_wrap=True)
+    tbl.add_column("Arch", overflow="fold")
     tbl.add_column("VRAM", justify="right", no_wrap=True)
-    tbl.add_column("RAM tbl", justify="right", no_wrap=True)
+    tbl.add_column("RAM", justify="right", no_wrap=True)
     tbl.add_column("Ctx", justify="right", no_wrap=True)
-    tbl.add_column("tok/s*", justify="right", no_wrap=True)
-    tbl.add_column("Notes")
+    tbl.add_column("tok/s", justify="right", no_wrap=True)
     for m in MODELS.values():
         key = f"{m.key} ★" if m.recommended else m.key
+        ctx_lbl = f"{m.default_ctx // 1024}k" if m.default_ctx % 1024 == 0 else str(m.default_ctx)
         tbl.add_row(
             key,
             m.tier,
             m.arch,
             f"{m.vram_gb:.1f}G",
             f"{m.ram_table_gb:.1f}G" if m.ram_table_gb else "—",
-            str(m.default_ctx),
+            ctx_lbl,
             m.est_tps or "—",
-            m.notes,
         )
     console.print(tbl)
 
@@ -407,17 +531,19 @@ def up(
                 except Exception as exc:
                     last_err = str(exc)
                     console.print(f"[red]✗ Kaggle '{acc.name}' failed: {exc}[/red]")
-                    err_s = str(exc)[:200]
-                    cd_ts = time.time() + 300
+                    is_queue_or_cancel = "stayed in QUEUED" in last_err or "Cancelled" in last_err
+                    if not is_queue_or_cancel:
+                        err_s = last_err[:200]
+                        cd_ts = time.time() + 300
 
-                    def _mark_k_err(latest: RouterConfig, _name: str = acc.name, _err: str = err_s, _cd: float = cd_ts) -> None:
-                        a = find_kaggle_account(latest, _name)
-                        if a:
-                            a.last_error = _err
-                            a.cooldown_until = _cd
+                        def _mark_k_err(latest: RouterConfig, _name: str = acc.name, _err: str = err_s, _cd: float = cd_ts) -> None:
+                            a = find_kaggle_account(latest, _name)
+                            if a:
+                                a.last_error = _err
+                                a.cooldown_until = _cd
 
-                    update_config(_mark_k_err)
-                    if account:
+                        update_config(_mark_k_err)
+                    if account or provider != "auto":
                         break
                     console.print("[yellow]↻ Failing over to next account / backend...[/yellow]")
 

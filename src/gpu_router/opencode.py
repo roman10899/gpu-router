@@ -55,7 +55,7 @@ def register_opencode_provider(
     providers = data.setdefault("providers", {})
 
     ctx_lim = _resolve_context_limit(cfg, context_limit)
-    out_lim = min(8192, max(2048, ctx_lim // 4))
+    out_lim = min(16384, max(4096, ctx_lim // 4))
     base_url = f"http://{cfg.proxy_host}:{cfg.proxy_port}/v1"
     providers["gpu-router"] = {
         "name": "Free GPU Router (Kaggle/Colab)",

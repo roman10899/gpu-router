@@ -455,7 +455,8 @@ def finalize_dataset_upload(
         "    req.is_private = True\n"
         "    req.files = files\n"
         "    resp = client.datasets.dataset_api_client.create_dataset(req)\n"
-        "    err = getattr(resp, 'error', '') or ''\n"
+        "    status = str(getattr(resp, 'status', '') or '')\n"
+        "    err = str(getattr(resp, 'error', '') or '')\n"
         "    if err and 'already in use' in err.lower():\n"
         "        vreq = ApiCreateDatasetVersionRequest()\n"
         "        vreq.owner_slug = p['owner_slug']\n"
@@ -465,14 +466,15 @@ def finalize_dataset_upload(
         "        body.files = files\n"
         "        vreq.body = body\n"
         "        vresp = client.datasets.dataset_api_client.create_dataset_version(vreq)\n"
-        "        verr = getattr(vresp, 'error', '') or ''\n"
-        "        if verr:\n"
-        "            raise RuntimeError(verr)\n"
-        "        print(json.dumps({'ok': True, 'ref': p['owner_slug'] + '/' + p['slug'], 'mode': 'version'}))\n"
-        "    elif err:\n"
-        "        raise RuntimeError(err)\n"
+        "        vstatus = str(getattr(vresp, 'status', '') or '')\n"
+        "        verr = str(getattr(vresp, 'error', '') or '')\n"
+        "        if verr or (vstatus and vstatus.lower() != 'ok'):\n"
+        "            raise RuntimeError(f'create_dataset_version failed (status={vstatus!r}): {verr}')\n"
+        "        print(json.dumps({'ok': True, 'ref': p['owner_slug'] + '/' + p['slug'], 'mode': 'version', 'status': vstatus}))\n"
+        "    elif err or (status and status.lower() != 'ok'):\n"
+        "        raise RuntimeError(f'create_dataset failed (status={status!r}): {err}')\n"
         "    else:\n"
-        "        print(json.dumps({'ok': True, 'ref': p['owner_slug'] + '/' + p['slug'], 'mode': 'create'}))\n"
+        "        print(json.dumps({'ok': True, 'ref': p['owner_slug'] + '/' + p['slug'], 'mode': 'create', 'status': status}))\n"
     )
     res = subprocess.run(
         [_kaggle_python(), "-c", script, json.dumps(payload)],
@@ -545,9 +547,28 @@ def parse_cache_upload_events(log_path: Path) -> dict[str, dict]:
     return events
 
 
+def _check_dataset_ready(account: KaggleAccount, dataset_ref: str) -> str:
+    """Return lowercase dataset status string ('ready', 'pending', 'error', etc.) or '' if unavailable."""
+    try:
+        res = subprocess.run(
+            [_kaggle_bin(), "datasets", "status", dataset_ref],
+            env=_account_env(account),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        if res.returncode == 0:
+            return res.stdout.strip().lower()
+    except Exception:
+        pass
+    return ""
+
+
 def process_pending_cache_jobs(cfg: RouterConfig | None = None) -> list[str]:
-    """Check kernel logs for completed GCS uploads, finalize private datasets, and link them in config."""
-    from gpu_router.config import find_kaggle_account, load_config
+    """Check kernel logs for completed GCS uploads, finalize private datasets, and link once ready."""
+    from gpu_router.config import load_config
 
     cur_cfg = cfg or load_config()
     if not CACHE_JOBS_PATH.exists():
@@ -564,6 +585,36 @@ def process_pending_cache_jobs(cfg: RouterConfig | None = None) -> list[str]:
             model_key = str(job.get("model_key", ""))
             username = str(job.get("username", ""))
             slug = str(job.get("slug", ""))
+            state = str(job.get("state", "uploading"))
+            acc = find_kaggle_account(cur_cfg, acc_name)
+            if not acc:
+                changed = True
+                continue
+
+            # Only link in config.json after Kaggle reports `ready` (avoids saving 403/failed refs!)
+            if state == "verifying":
+                ref = str(job.get("ref") or f"{username}/{slug}")
+                ensure_fresh_kaggle_token(acc)
+                ds_st = _check_dataset_ready(acc, ref)
+                if "ready" in ds_st:
+                    update_config(
+                        lambda latest, _ck=cache_key_for(acc_name, model_key), _ref=ref: latest.kaggle_dataset_cache.__setitem__(_ck, _ref)
+                    )
+                    print(f"[cache-auto] Verified READY & linked [{acc_name}] {model_key} -> {ref} (private)", flush=True)
+                    finalized.append(ref)
+                    changed = True
+                    continue
+                if "error" in ds_st:
+                    print(f"[cache-auto] Kaggle rejected dataset {ref} (status={ds_st}); not linking.", flush=True)
+                    changed = True
+                    continue
+                if time.time() - float(job.get("finalized_at", job.get("created_at", 0))) > 1200:
+                    print(f"[cache-auto] Dataset {ref} still not ready after 20m (last status={ds_st!r}); not linking.", flush=True)
+                    changed = True
+                    continue
+                remaining.append(job)
+                continue
+
             files = job.get("files") or {}
             log_file = LOGS_DIR / f"kaggle-{acc_name}.log"
             events = parse_cache_upload_events(log_file)
@@ -581,28 +632,23 @@ def process_pending_cache_jobs(cfg: RouterConfig | None = None) -> list[str]:
                         any_failed = True
                         changed = True
             if any_failed:
-                # Drop failed job so it doesn't loop forever; user can retry with --cache-auto
                 print(f"[cache-auto] Aborting job {acc_name}:{model_key} due to upload error.", flush=True)
                 changed = True
                 continue
             if files and all(f.get("uploaded") for f in files.values()):
-                acc = find_kaggle_account(cur_cfg, acc_name)
-                if not acc:
-                    changed = True
-                    continue
+                ensure_fresh_kaggle_token(acc)
                 tokens = [str(f["token"]) for f in files.values()]
                 try:
                     ref = finalize_dataset_upload(acc, username, slug, str(job.get("title", slug)), tokens)
-                    update_config(
-                        lambda latest, _ck=cache_key_for(acc_name, model_key), _ref=ref: latest.kaggle_dataset_cache.__setitem__(_ck, _ref)
-                    )
-                    print(f"[cache-auto] Finalized & linked [{acc_name}] {model_key} -> {ref} (private)", flush=True)
-                    finalized.append(ref)
+                    job["state"] = "verifying"
+                    job["ref"] = ref
+                    job["finalized_at"] = time.time()
+                    print(f"[cache-auto] Created {ref} — waiting for Kaggle status 'ready' before linking...", flush=True)
                     changed = True
+                    remaining.append(job)
                     continue
                 except Exception as exc:
                     print(f"[cache-auto] Finalize retry pending for {acc_name}:{model_key}: {exc}", flush=True)
-            # Expire abandoned jobs older than 6 hours
             if time.time() - float(job.get("created_at", 0)) > 6 * 3600:
                 changed = True
                 continue
@@ -750,12 +796,22 @@ def start_kaggle(
     log_file.write_text("", encoding="utf-8")
 
     t0 = time.time()
+    run_started_at: float | None = None
+    queue_timeout_s = 4 * 3600
     last_line = ""
     last_status = ""
     stream_started = False
     keep_stream = False
     try:
-        while time.time() - t0 < eff_timeout:
+        while True:
+            now = time.time()
+            if run_started_at is not None and (now - run_started_at) >= eff_timeout:
+                break
+            if run_started_at is None and (now - t0) >= queue_timeout_s:
+                raise TimeoutError(
+                    f"Kaggle kernel {kernel_id} stayed in QUEUED for {queue_timeout_s // 60}m "
+                    f"(no GPU quota was spent)."
+                )
             if cancel_event and cancel_event.is_set():
                 ready_payload = parse_latest_ready_from_log(log_file)
                 if ready_payload and ready_payload.get("url") and ready_payload.get("api_key"):
@@ -785,6 +841,8 @@ def start_kaggle(
                     env=_account_env(account),
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=15,
                 ).stdout.strip()
                 st_up = st.upper()
@@ -815,6 +873,8 @@ def start_kaggle(
                     tail = "\n".join(read_log_tail(log_file, max_bytes=32768).splitlines()[-30:])
                     raise RuntimeError(f"Kaggle kernel ended ({st}):\n{tail}")
                 if "RUNNING" in st_up:
+                    if run_started_at is None:
+                        run_started_at = time.time()
                     ensure_kaggle_log_stream(account, kernel_id)
                     stream_started = True
                     if on_progress:
@@ -828,12 +888,15 @@ def start_kaggle(
                     env=_account_env(account),
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=15,
                 ).stdout.strip()
                 if "QUEUED" in st_chk.upper():
                     stop_kaggle_log_stream(account.name)
                     log_file.write_text("", encoding="utf-8")
                     stream_started = False
+                    run_started_at = None
                     if cancel_event:
                         cancel_event.wait(8)
                     else:
@@ -885,6 +948,8 @@ def start_kaggle(
                         env=_account_env(account),
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         timeout=15,
                     ).stdout.strip()
                     if any(k in st.upper() for k in ("ERROR", "CANCEL", "COMPLETE")):
@@ -903,7 +968,7 @@ def start_kaggle(
                 time.sleep(3)
 
         tail = "\n".join(read_log_tail(log_file, max_bytes=32768).splitlines()[-30:])
-        raise TimeoutError(f"Kaggle kernel {kernel_id} timed out after {eff_timeout}s:\n{tail}")
+        raise TimeoutError(f"Kaggle kernel {kernel_id} timed out after {eff_timeout}s of RUNNING:\n{tail}")
     finally:
         if not keep_stream:
             stop_kaggle_log_stream(account.name)
