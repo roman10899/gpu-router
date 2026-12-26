@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gpubindr"
-version = "0.1.4"
+version = "0.1.5"
 description = "Cross-platform multi-account Kaggle 2xT4 + Colab Free T4 + OpenRouter router for OpenCode"
 readme = "README.md"
 license = { text = "MIT" }

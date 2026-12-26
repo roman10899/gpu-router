@@ -34,7 +34,7 @@ body:
     attributes:
       label: gpubindr version
       description: Output of `gpubindr version`
-      placeholder: "0.1.4"
+      placeholder: "0.1.5"
   - type: textarea
     id: doctor
     attributes:

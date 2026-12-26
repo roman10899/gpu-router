@@ -2,6 +2,22 @@
 
 All notable changes to `gpubindr` (formerly `gpu-router`) are documented in this file.
 
+## [0.1.5] - 2026-12-26
+
+### Added
+- **Colab Queue Bridge** (ported & hardened from `exp/colab-bridge`): when Kaggle stays `QUEUED` past `queue_bridge_delay_s` (25s) and a Colab account is available, `gpubindr` keeps the Kaggle queue spot in `pending_upgrade.json` and launches Colab Free 1×T4 immediately. Once Kaggle reaches `READY` and passes `/health` (with DoH fallback), the proxy promotes Kaggle atomically before shutting down Colab.
+- TUI `Settings` toggle (`Colab queue bridge`), home-screen queued status line, CLI `--bridge/--no-bridge` flag, and `pending_upgrade` field in `/__router/status`.
+- **Colab-only `Start Colab` button** in the TUI home menu (skips Kaggle entirely via `provider="colab", resume=False`).
+
+### Changed
+- **Faster cold starts on Kaggle & Colab**: parallel downloads of `llama.cpp`, `cudart`, `cloudflared`, model weights, and `extra_files` (with automatic `aria2c -x 16` when preinstalled, `curl` fallback); early parallel `cloudflared` tunnel launch; async background `smoke #1b/#2` probes after `emit_ready()`.
+
+### Fixed
+- Filtered `curl` header noise (`% Total`, `Dload`) from Colab provisioning progress messages.
+- Enabled UTF-8 stdout/stderr in `run_proxy_forever()` to prevent mojibake in Windows `proxy.log`.
+- Prevented `POST /__router/start` from resuming a pending Kaggle job when `provider="colab"` is explicitly requested.
+- Moved `GPUBINDR_HOME` test isolation to module level in `tests/conftest.py` so `pytest` never touches real user logs/config.
+
 ## [0.1.4] - 2026-12-26
 
 ### Changed
