@@ -46,8 +46,8 @@ jobs:
       - name: Syntax check (compileall)
         run: uv run --python ${{ matrix.python-version }} --no-project python -m compileall -q src tests
 
-      - name: Run test suite
-        run: uv run --python ${{ matrix.python-version }} --no-project --with-editable . python tests/test_router.py
+      - name: Run test suite (pytest)
+        run: uv run --python ${{ matrix.python-version }} --no-project --with-editable . --with pytest pytest -v
 
       - name: Windows non-UTF-8 console smoke test
         if: runner.os == 'Windows'

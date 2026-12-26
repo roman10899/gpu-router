@@ -16,8 +16,6 @@ import hmac
 import json
 import os
 import signal
-import subprocess
-import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -41,7 +39,6 @@ from gpu_router.backends.kaggle_backend import (
 from gpu_router.backends.openrouter_backend import build_openrouter_upstream
 from gpu_router.catalog import get_model
 from gpu_router.config import (
-    LOGS_DIR,
     STATE_PATH,
     ActiveUpstream,
     PendingStart,
@@ -54,10 +51,26 @@ from gpu_router.config import (
     update_config,
     update_state,
 )
+from gpu_router.logging_utils import get_logger
 from gpu_router.opencode import sync_opencode_context_if_registered
-from gpu_router.platform_utils import is_pid_alive, popen_detached, rewrite_url_with_doh, terminate_pid
+from gpu_router.platform_utils import rewrite_url_with_doh
+from gpu_router.proxy_client import (  # noqa: F401
+    PROXY_LOG,
+    _control_auth_headers,
+    cancel_proxy_start,
+    cancel_proxy_start_with_message,
+    cancel_rotation,
+    ensure_proxy_running,
+    get_proxy_status,
+    is_proxy_running,
+    reload_proxy_config,
+    request_proxy_start,
+    reset_rotation_cancel,
+    stop_proxy,
+)
 
-PROXY_LOG = LOGS_DIR / "proxy.log"
+log = get_logger("gpu_router.proxy")
+COLAB_MAX_HEALTH_FAILS = 6
 _METRICS_LOCK = threading.Lock()
 _ROTATE_LOCK = threading.Lock()
 _ROTATE_CANCEL = threading.Event()
@@ -473,6 +486,67 @@ def _make_shared_client() -> httpx.Client:
     )
 
 
+def _check_colab_health_tick(
+    cfg: RouterConfig,
+    active: ActiveUpstream,
+    fail_state: dict[str, object],
+    max_fails: int = COLAB_MAX_HEALTH_FAILS,
+) -> bool:
+    """Monitor active Colab session; clear & cool down after repeated tunnel failures.
+
+    Returns True if the session was declared dead and cleared.
+    """
+    acc_key = f"{active.account_name}:{active.started_at}"
+    if fail_state.get("key") != acc_key:
+        fail_state["key"] = acc_key
+        fail_state["fails"] = 0
+
+    try:
+        ensure_colab_tunnel_running(cfg, active)
+    except Exception as exc:
+        log.warning("Failed to ensure Colab tunnel for %s: %s", active.account_name, exc)
+
+    healthy = False
+    try:
+        r = httpx.get(f"{active.url.rstrip('/')}/health", timeout=1.5)
+        healthy = r.status_code == 200
+    except httpx.HTTPError:
+        healthy = False
+
+    if healthy:
+        fail_state["fails"] = 0
+        return False
+
+    fails = int(fail_state.get("fails", 0)) + 1
+    fail_state["fails"] = fails
+    log.debug("Colab health check failed for %s (%s/%s)", active.account_name, fails, max_fails)
+    if fails < max_fails:
+        return False
+
+    print(
+        f"[proxy] Colab session '{active.account_name}' unreachable {fails}x in a row; "
+        f"marking inactive and falling back.",
+        flush=True,
+    )
+    log.warning("Colab session '%s' declared dead after %s failed checks", active.account_name, fails)
+    cd_ts = time.time() + 600
+
+    def _clear_active(s: RouterState) -> None:
+        if s.active and s.active.provider == "colab" and s.active.account_name == active.account_name:
+            s.active = None
+
+    def _cool_acc(latest: RouterConfig) -> None:
+        a = find_colab_account(latest, active.account_name)
+        if a:
+            a.cooldown_until = cd_ts
+            a.last_error = "Colab session dropped / tunnel unreachable"
+
+    update_state(_clear_active)
+    update_config(_cool_acc)
+    fail_state["fails"] = 0
+    return True
+
+
 def _start_background_watchers(cfg_ref: dict[str, RouterConfig], stop_evt: threading.Event) -> None:
     def _metrics_flusher() -> None:
         while not stop_evt.wait(2.0):
@@ -492,17 +566,19 @@ def _start_background_watchers(cfg_ref: dict[str, RouterConfig], stop_evt: threa
             update_state(_apply)
 
     def _url_rotation_watcher() -> None:
+        colab_fail_state: dict[str, object] = {"key": "", "fails": 0}
         while not stop_evt.wait(8.0):
             st = load_state()
             active = st.active
             if not active:
+                colab_fail_state["fails"] = 0
                 continue
             cfg = load_config()
             if active.provider == "colab":
                 try:
-                    ensure_colab_tunnel_running(cfg, active)
-                except Exception:
-                    pass
+                    _check_colab_health_tick(cfg, active, colab_fail_state)
+                except Exception as exc:
+                    log.warning("Colab health watcher error: %s", exc)
                 continue
             if active.provider != "kaggle":
                 continue
@@ -510,8 +586,8 @@ def _start_background_watchers(cfg_ref: dict[str, RouterConfig], stop_evt: threa
             if acc and active.kernel_id:
                 try:
                     ensure_kaggle_log_stream(acc, active.kernel_id)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug("ensure_kaggle_log_stream failed: %s", exc)
             updated = sync_active_kaggle_url(active)
             if updated is not None:
                 def _swap(s, _kid: str = active.kernel_id, _upd: ActiveUpstream = updated):
@@ -523,8 +599,8 @@ def _start_background_watchers(cfg_ref: dict[str, RouterConfig], stop_evt: threa
             # Finalize any completed background auto-cache dataset uploads
             try:
                 process_pending_cache_jobs(cfg)
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("process_pending_cache_jobs failed: %s", exc)
 
     def _quota_rotation_watcher() -> None:
         while True:
@@ -934,180 +1010,9 @@ def run_proxy_forever() -> None:
     finally:
         stop_evt.set()
         shared_client.close()
+
         def _clear(s):
             if s.proxy_pid == os.getpid():
                 s.proxy_pid = None
-        update_state(_clear)
-
-
-def is_proxy_running(cfg: RouterConfig) -> bool:
-    try:
-        r = httpx.get(f"http://{cfg.proxy_host}:{cfg.proxy_port}/health", timeout=0.6)
-        return r.status_code == 200
-    except Exception:
-        return False
-
-
-def ensure_proxy_running(cfg: RouterConfig) -> bool:
-    if is_proxy_running(cfg):
-        return True
-    LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    log_fh = open(PROXY_LOG, "a", encoding="utf-8")
-    popen_detached(
-        [sys.executable, "-m", "gpu_router", "proxy-serve"],
-        stdout=log_fh,
-        stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL,
-    )
-    log_fh.close()
-    for _ in range(25):
-        if is_proxy_running(cfg):
-            return True
-        time.sleep(0.15)
-    return False
-
-
-def _control_auth_headers(cfg: RouterConfig) -> dict[str, str]:
-    if cfg.require_proxy_auth and cfg.proxy_api_key:
-        return {"Authorization": f"Bearer {cfg.proxy_api_key}"}
-    return {}
-
-
-def cancel_rotation(cfg: RouterConfig) -> bool:
-    """Signal the local proxy to cancel any in-progress quota auto-rotation.
-
-    Returns True if a rotation was actively in progress when cancelled.
-    """
-    try:
-        r = httpx.post(
-            f"http://{cfg.proxy_host}:{cfg.proxy_port}/__router/cancel-rotate",
-            headers=_control_auth_headers(cfg),
-            timeout=2.0,
-        )
-        if r.status_code == 200:
-            return bool(r.json().get("was_rotating", False))
-    except Exception:
-        pass
-    return False
-
-
-def reset_rotation_cancel(cfg: RouterConfig) -> None:
-    """Clear the rotation cancel flag on the local proxy after starting a fresh session."""
-    try:
-        httpx.post(
-            f"http://{cfg.proxy_host}:{cfg.proxy_port}/__router/reset-rotate",
-            headers=_control_auth_headers(cfg),
-            timeout=1.5,
-        )
-    except Exception:
-        pass
-
-
-def get_proxy_status(cfg: RouterConfig) -> dict | None:
-    """Query local proxy status (active, pending startup, errors, request count)."""
-    try:
-        r = httpx.get(
-            f"http://{cfg.proxy_host}:{cfg.proxy_port}/__router/status",
-            headers=_control_auth_headers(cfg),
-            timeout=1.0,
-        )
-        if r.status_code == 200:
-            return r.json()
-    except Exception:
-        pass
-    return None
-
-
-def request_proxy_start(
-    cfg: RouterConfig,
-    model: str | None = None,
-    provider: str = "auto",
-    account: str | None = None,
-    ctx: int | None = None,
-    cache_auto: bool = False,
-    resume: bool = True,
-) -> dict | None:
-    """Ask the persistent local proxy to start (or resume) a GPU session in the background."""
-    try:
-        r = httpx.post(
-            f"http://{cfg.proxy_host}:{cfg.proxy_port}/__router/start",
-            headers=_control_auth_headers(cfg),
-            json={
-                "model": model,
-                "provider": provider,
-                "account": account,
-                "ctx": ctx,
-                "cache_auto": cache_auto,
-                "resume": resume,
-            },
-            timeout=2.5,
-        )
-        if r.status_code == 200:
-            return r.json()
-    except Exception:
-        pass
-    return None
-
-
-def cancel_proxy_start_with_message(cfg: RouterConfig) -> tuple[bool, str]:
-    """Cancel any in-progress startup and return (was_starting, status_message)."""
-    try:
-        r = httpx.post(
-            f"http://{cfg.proxy_host}:{cfg.proxy_port}/__router/cancel-start",
-            headers=_control_auth_headers(cfg),
-            timeout=35.0,
-        )
-        if r.status_code == 200:
-            d = r.json()
-            return bool(d.get("was_starting", False)), str(d.get("message") or "")
-    except Exception:
-        pass
-    msg = ""
-    st_p = load_state().pending
-    if st_p and st_p.provider == "kaggle" and st_p.kernel_id:
-        p_acc = find_kaggle_account(cfg, st_p.account_name)
-        if p_acc:
-            _ok, msg = cancel_kaggle_pending_kernel(p_acc, st_p.kernel_id, managed_slug=cfg.kaggle_kernel_slug)
-    update_state(lambda s: setattr(s, "pending", None))
-    return False, msg
-
-
-def cancel_proxy_start(cfg: RouterConfig) -> bool:
-    """Signal the local proxy to cancel any in-progress startup and tear down queued Kaggle kernels."""
-    was_starting, _msg = cancel_proxy_start_with_message(cfg)
-    return was_starting
-
-
-def reload_proxy_config(cfg: RouterConfig) -> bool:
-    """Notify the running local proxy to reload config.json immediately."""
-    try:
-        r = httpx.post(
-            f"http://{cfg.proxy_host}:{cfg.proxy_port}/__router/reload",
-            headers=_control_auth_headers(cfg),
-            timeout=1.5,
-        )
-        return r.status_code == 200
-    except Exception:
-        return False
-
-
-def stop_proxy(cfg: RouterConfig) -> bool:
-    st = load_state()
-    target_pid = st.proxy_pid
-    stopped = False
-    if target_pid:
-        terminate_pid(target_pid)
-        for _ in range(15):
-            if not is_pid_alive(target_pid):
-                stopped = True
-                break
-            time.sleep(0.1)
-    if not stopped:
-        stopped = not is_proxy_running(cfg)
-    if stopped and target_pid:
-        def _clear(s: RouterState) -> None:
-            if s.proxy_pid == target_pid:
-                s.proxy_pid = None
 
         update_state(_clear)
-    return stopped

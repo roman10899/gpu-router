@@ -1,0 +1,134 @@
+"""TUI navigation, zero-lag rendering, InstallScreen, and pending startup display tests."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from unittest.mock import patch
+
+from gpu_router.config import PendingStart, RouterConfig, load_state, save_state, update_state
+from gpu_router.tui import (
+    AccountsScreen,
+    GpuRouterApp,
+    InstallScreen,
+    LogsScreen,
+    ModelsScreen,
+    SettingsScreen,
+)
+
+
+def _tui_mocks():
+    return (
+        patch("gpu_router.tui.ensure_proxy_running", return_value=True),
+        patch("gpu_router.tui.is_proxy_running", return_value=True),
+        patch("gpu_router.tui.fetch_all_quotas", return_value=[]),
+        patch("gpu_router.tui.get_proxy_status", return_value={"ok": True, "starting": False, "pending": None}),
+        patch("gpu_router.tui_screens.fetch_all_quotas", return_value=[]),
+        patch("gpu_router.tui_screens.fetch_all_colab_quotas", return_value=[]),
+    )
+
+
+def test_tui_speed_and_screens() -> None:
+    async def run() -> None:
+        app = GpuRouterApp()
+        t0 = time.perf_counter()
+        m1, m2, m3, m4, m5, m6 = _tui_mocks()
+        with m1, m2, m3, m4, m5, m6:
+            async with app.run_test(size=(100, 30)) as pilot:
+                first_frame_ms = (time.perf_counter() - t0) * 1000
+                assert first_frame_ms < 2000
+                await pilot.press("down", "enter")
+                await pilot.pause(0.05)
+                assert isinstance(app.screen, ModelsScreen)
+                await pilot.press("escape", "down", "enter")
+                await pilot.pause(0.05)
+                assert isinstance(app.screen, AccountsScreen)
+                await pilot.press("escape", "down", "enter")
+                await pilot.pause(0.05)
+                assert isinstance(app.screen, SettingsScreen)
+                await pilot.press("escape", "down", "down", "down", "enter")
+                await pilot.pause(0.05)
+                assert isinstance(app.screen, LogsScreen)
+                await pilot.press("escape", "q")
+                assert RouterConfig().idle_minutes == 120
+
+    asyncio.run(run())
+
+
+def test_tui_missing_cli_install_screen() -> None:
+    async def run() -> None:
+        app = GpuRouterApp()
+        m1, m2, m3, m4, m5, m6 = _tui_mocks()
+        with (
+            m1, m2, m3, m4, m5, m6,
+            patch("gpu_router.tui.cli_available", return_value=(False, "__nonexistent__")),
+            patch("gpu_router.tui_screens.cli_available", return_value=(False, "__nonexistent__")),
+            patch("gpu_router.tui.register_opencode_provider") as m_reg,
+        ):
+            async with app.run_test(size=(100, 30)) as pilot:
+                await pilot.pause(0.05)
+                menu = app.query_one("#menu")
+                ids = [str(menu.get_option_at_index(i).id) for i in range(menu.option_count)]
+                assert "install_kaggle" in ids
+
+                menu.highlighted = ids.index("oc_open")
+                await pilot.press("enter")
+                await pilot.pause(0.05)
+                m_reg.assert_not_called()
+
+                menu.highlighted = ids.index("install_kaggle")
+                await pilot.press("enter")
+                await pilot.pause(0.05)
+                assert isinstance(app.screen, InstallScreen)
+                await pilot.press("escape")
+                await pilot.pause(0.05)
+
+                app.push_screen(AccountsScreen())
+                await pilot.pause(0.05)
+                acc_list = app.screen.query_one("#acc-list")
+                acc_ids = [str(acc_list.get_option_at_index(i).id) for i in range(acc_list.option_count)]
+                assert "install_kaggle" in acc_ids and "install_colab" in acc_ids
+                acc_list.highlighted = acc_ids.index("add_kaggle")
+                await pilot.press("enter")
+                await pilot.pause(0.05)
+                assert isinstance(app.screen, InstallScreen)
+                with patch("gpu_router.tui_screens.install_provider_cli", return_value=(True, "Installed Kaggle CLI")) as m_inst:
+                    await pilot.press("enter")
+                    await pilot.pause(0.1)
+                    m_inst.assert_called_once_with("kaggle")
+                    assert isinstance(app.screen, AccountsScreen)
+
+    asyncio.run(run())
+
+
+def test_tui_shows_pending_queued_state() -> None:
+    orig = load_state()
+    pending = PendingStart(
+        provider="kaggle",
+        account_name="k1",
+        username="u1",
+        kernel_id="u1/gpu-router-2t4",
+        model_key="qwen3-coder-30b",
+        ctx=98304,
+        started_at=time.time() - 45,
+        phase="queued",
+        message="Waiting in Kaggle GPU queue (QUEUED)...",
+    )
+    update_state(lambda s: (setattr(s, "active", None), setattr(s, "pending", pending)))
+    try:
+        async def run() -> None:
+            app = GpuRouterApp()
+            m1, m2, m3, _m4, m5, m6 = _tui_mocks()
+            with (
+                m1, m2, m3, m5, m6,
+                patch("gpu_router.tui.get_proxy_status", return_value={"ok": True, "starting": True, "pending": pending.model_dump()}),
+            ):
+                async with app.run_test(size=(100, 30)) as pilot:
+                    await pilot.pause(0.05)
+                    status_txt = str(app.query_one("#status-line").render())
+                    assert "QUEUED" in status_txt and "kaggle/k1" in status_txt
+                    assert str(app.query_one("#menu").get_option_at_index(0).id) == "stop"
+
+        asyncio.run(run())
+    finally:
+        save_state(orig)

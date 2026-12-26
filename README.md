@@ -9,9 +9,16 @@
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](#installation)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-*Up to **81.2 tok/s** decode · **468.6 tok/s** prefill · **0.32s TTFT** on **free** Kaggle `2× Tesla T4` (verified live)*
+*Up to **81.2 tok/s** decode on Kaggle `2× T4` · **50.06 tok/s** decode / **0.70s** TTFT on Colab Free `1× T4` (verified live)*
 
 </div>
+
+> **60-Second Quickstart:**
+> ```bash
+> uv tool install git+https://github.com/roman10899/gpu-router.git
+> gpu-router setup   # installs kaggle/colab CLIs, connects account, links OpenCode
+> gpu-router         # launch TUI and press Enter on Start
+> ```
 
 ---
 
@@ -217,12 +224,10 @@ gpu-router config set require_proxy_auth true
 ## Testing
 
 ```bash
-python tests/test_router.py
-# or via uv (recommended on Windows where `python` may open Microsoft Store):
-uv run --no-project --with-editable . tests/test_router.py
+uv run --no-project --with-editable . --with pytest pytest -v
 ```
 
-Covers cross-platform `file_lock` concurrency, multi-account Kaggle/Colab selection, `cloudflared` URL rotation parsing, proxy Bearer auth + keep-alive forwarding, TUI latency & navigation, dataset caching staging + per-account scoping, mid-session rotation cancellation, and log-stream PID lifecycle.
+Covers cross-platform `file_lock` concurrency, multi-account Kaggle/Colab selection, `cloudflared` URL rotation parsing, proxy Bearer auth + CSRF + malformed HTTP `400` + dead Colab session detection, persistent startup/resume, TUI latency & `InstallScreen`, dataset caching staging + subdir keys + per-account scoping, real LF-ending checks on `remote/*`, and real Windows `PYTHONUTF8=0` CLI smoke checks.
 
 ## License
 

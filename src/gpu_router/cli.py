@@ -213,6 +213,7 @@ def help_cmd() -> None:
     body.append("Interface\n", style="bold #fab283")
     body.append("  gpu-router                              open TUI menu\n")
     body.append("  gpu-router ui                           same as above\n")
+    body.append("  gpu-router setup                        guided first-run wizard\n")
     body.append("  gpu-router help                         this reference\n\n")
 
     body.append("GPU Control\n", style="bold #fab283")
@@ -245,6 +246,66 @@ def help_cmd() -> None:
     body.append("  gpu-router config set <key> <value>\n")
     body.append("    (idle_minutes, auto_rotate_quota, require_proxy_auth, default_*_model)\n")
     console.print(Panel(body, title=f"[bold #fab283]gpu-router v{__version__} — help[/bold #fab283]", border_style="#fab283"))
+
+
+@app.command()
+def setup() -> None:
+    """Guided first-run wizard: install CLIs, connect an account, link OpenCode."""
+    import sys
+
+    console.print(Panel(
+        "[bold #fab283]gpu-router setup[/bold #fab283]\n"
+        "[dim]Checks CLIs, installs missing providers, links your first account & OpenCode.[/dim]",
+        border_style="#fab283",
+    ))
+
+    k_ok, _ = cli_available("kaggle")
+    c_ok, _ = cli_available("colab")
+    if not k_ok:
+        hint = provider_install_hint("kaggle")
+        console.print(f"[yellow]• Kaggle CLI is missing[/yellow] ({hint})")
+        if sys.stdin.isatty() and provider_install_command("kaggle") and typer.confirm("  Install Kaggle CLI now?", default=True):
+            with console.status(f"[cyan]Running {hint}...[/cyan]"):
+                ok, msg = install_provider_cli("kaggle")
+            console.print(f"  {'[green]✓[/green]' if ok else '[red]✗[/red]'} {msg}")
+            k_ok = ok
+    else:
+        console.print("[green]✓ Kaggle CLI installed[/green]")
+
+    if not c_ok:
+        hint = provider_install_hint("colab")
+        console.print(f"[dim]• Google Colab CLI (optional) is not installed ({hint})[/dim]")
+        if sys.stdin.isatty() and provider_install_command("colab") and typer.confirm("  Install Google Colab CLI now?", default=False):
+            with console.status(f"[cyan]Running {hint}...[/cyan]"):
+                ok, msg = install_provider_cli("colab")
+            console.print(f"  {'[green]✓[/green]' if ok else '[red]✗[/red]'} {msg}")
+            c_ok = ok
+    else:
+        console.print("[green]✓ Google Colab CLI installed[/green]")
+
+    cfg = load_config()
+    if k_ok and not cfg.kaggle_accounts and sys.stdin.isatty():
+        if typer.confirm("• Add your first Kaggle account ('default') now?", default=True):
+            try:
+                account_add(provider="kaggle", name="default", priority=10)
+            except typer.Exit:
+                pass
+    elif c_ok and not cfg.colab_accounts and sys.stdin.isatty():
+        if typer.confirm("• Add your first Colab account ('default') now?", default=True):
+            try:
+                account_add(provider="colab", name="default", priority=10)
+            except typer.Exit:
+                pass
+
+    cfg = load_config()
+    if sys.stdin.isatty() and typer.confirm("• Register gpu-router in OpenCode and set as default?", default=True):
+        ensure_proxy_running(cfg)
+        p = register_opencode_provider(cfg, set_default=True)
+        console.print(f"[green]✓ OpenCode updated:[/green] {p}")
+
+    console.print("")
+    doctor()
+    console.print("\n[bold green]Next:[/bold green] run [cyan]gpu-router[/cyan] (TUI) or [cyan]gpu-router up[/cyan].")
 
 
 @app.command()
