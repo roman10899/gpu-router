@@ -1,0 +1,43 @@
+name: Bug report
+description: Report a crash, incorrect behavior, or OS compatibility issue
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and the expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `gpu-router ...`
+        2. Press ...
+        3. See error ...
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Linux
+        - macOS
+        - Windows 11 / 10
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: gpu-router version
+      description: Output of `gpu-router version`
+      placeholder: "0.1.3"
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `gpu-router doctor`
+      description: Please remove any private usernames or keys before pasting.
+      render: text

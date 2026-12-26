@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} · py${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Check remote scripts use LF line endings
+        shell: python
+        run: |
+          from pathlib import Path
+          for p in [*Path("src/gpu_router/remote").glob("*")]:
+              if p.is_file():
+                  data = p.read_bytes()
+                  assert b"\r\n" not in data, f"CRLF found in {p}"
+          print("Remote scripts LF check OK")
+
+      - name: Syntax check (compileall)
+        run: uv run --python ${{ matrix.python-version }} --no-project python -m compileall -q src tests
+
+      - name: Run test suite
+        run: uv run --python ${{ matrix.python-version }} --no-project --with-editable . python tests/test_router.py
+
+      - name: Windows non-UTF-8 console smoke test
+        if: runner.os == 'Windows'
+        env:
+          PYTHONUTF8: "0"
+          PYTHONIOENCODING: ""
+        run: |
+          $env:GPU_ROUTER_HOME = Join-Path $env:RUNNER_TEMP "gpu-router-ci-cp"
+          uv run --python ${{ matrix.python-version }} --no-project --with-editable . gpu-router version
+          uv run --python ${{ matrix.python-version }} --no-project --with-editable . gpu-router help
+          uv run --python ${{ matrix.python-version }} --no-project --with-editable . gpu-router models
+          uv run --python ${{ matrix.python-version }} --no-project --with-editable . gpu-router status

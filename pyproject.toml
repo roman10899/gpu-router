@@ -58,6 +58,7 @@ dev = [
 [project.urls]
 Homepage = "https://github.com/roman10899/gpu-router"
 Repository = "https://github.com/roman10899/gpu-router"
+Changelog = "https://github.com/roman10899/gpu-router/blob/main/CHANGELOG.md"
 Issues = "https://github.com/roman10899/gpu-router/issues"
 
 [project.scripts]

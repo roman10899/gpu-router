@@ -4,6 +4,8 @@
 
 **Turn free Kaggle (`2× T4`) & Google Colab (`1× T4`) quotas into one fast, persistent OpenAI-compatible LLM endpoint for OpenCode.**
 
+[![CI](https://github.com/roman10899/gpu-router/actions/workflows/ci.yml/badge.svg)](https://github.com/roman10899/gpu-router/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/roman10899/gpu-router)](https://github.com/roman10899/gpu-router/releases)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](#installation)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -39,7 +41,10 @@ OpenCode / any OpenAI client
 
 ## Features
 
-- **Cross-platform out of the box** — works on **Linux, macOS, and Windows** (uses `fcntl`/`msvcrt` locks, OS keyring via `keyring`, pure-Python SSH reconnect loop, zero `pkill`/`secret-tool` hard requirements).
+- **Cross-platform out of the box** — works on **Linux, macOS, and Windows** (uses `fcntl`/`msvcrt` locks, OS keyring via `keyring`, pure-Python SSH reconnect loop, `CREATE_NO_WINDOW` silent daemons on Windows, UTF-8 console reconfiguration, and LF-enforced remote scripts).
+- **Persistent background startup** — starting a GPU runs inside the local proxy (`state.json` `pending` tracking) and resumes automatically on restart, so closing the TUI while `QUEUED`/`RUNNING` never loses state.
+- **One-click CLI installer in TUI** — if `kaggle` or `google-colab-cli` is missing, the TUI offers an in-app install button instead of crashing.
+- **Cancel queued Kaggle runs** — cancelling a `QUEUED` or pre-ready Kaggle startup tears down the managed kernel (`kaggle kernels delete -y`, guarded by `managed_slug`) so you don't burn quota waiting.
 - **Minimal, zero-lag OpenCode-style TUI** — launches in **~35–45 ms** with zero blocking calls on the UI thread.
 - **Multi-account Kaggle pooling** — connect 2, 3, or N Kaggle accounts (30 GPU hrs/week each!), check combined quotas in parallel, and auto-rotate mid-session using `most_remaining`, `soonest_refresh`, or `priority`.
 - **Cancellable auto-rotation** — `gpu-router down` (or Stop in the TUI) sends `POST /__router/cancel-rotate` to abort any in-progress quota rotation before another kernel launches.
@@ -67,6 +72,17 @@ Measured end-to-end through `http://127.0.0.1:18100/v1` → Cloudflare Quick Tun
 | **OpenCode CLI** (`opencode run -m gpu-router/uncensored`) | `qwen3-coder-30b` | **`OPENCODE_OK`** |
 | **VRAM usage** (`ctx=32768`) | `qwen3-coder-30b` | GPU0: `10.2 / 15.4 GiB` · GPU1: `9.7 / 15.4 GiB` |
 | **Remote shutdown (`gpu-router down`)** | `qwen3-coder-30b` | **`~1s`** → `KernelWorkerStatus.COMPLETE` |
+
+### Live Benchmark (Free Google Colab `1× Tesla T4`, Windows 11)
+
+Measured end-to-end through `http://127.0.0.1:18100/v1` → OpenSSH tunnel → Colab Free `1× T4` (`ctx=24576`, `q8_0` KV cache, `llama-server b13710`):
+
+| Test | Model | Measured Result |
+|---|---|---|
+| **Decode / Prefill** | `qwen3-coder-30b-iq3` | **`50.06 tok/s`** decode · **`44.31 tok/s`** prefill |
+| **SSE streaming (Russian UTF-8)** | `qwen3-coder-30b-iq3` | **`0.70s` TTFT** · **`0.77s` total** |
+| **JSON tool calling** (`get_weather`) | `qwen3-coder-30b-iq3` | **`1.61s`** · valid JSON args · **PASS** |
+| **Cold launch** (download + start) | `qwen3-coder-30b-iq3` | **`5m 37s`** (`11.0 GiB` GGUF) |
 
 ---
 
@@ -187,6 +203,15 @@ gpu-router config set require_proxy_auth true
 - Every remote server generates a fresh random Bearer token (`sk-kr-...` / `sk-clb-...`) protecting both inference routes and `/__control/shutdown`.
 - Colab multi-account OAuth tokens are stored exclusively in your **OS keyring** (never plaintext files).
 - For extra local hardening, run `gpu-router config set require_proxy_auth true` so even local clients on `127.0.0.1` must present `proxy_api_key` (OpenCode is already configured with it automatically).
+
+---
+
+## Troubleshooting
+
+- **Run diagnostics first:** `gpu-router doctor` checks proxy health, Kaggle/Colab CLIs, auth tokens, OpenSSH, OS keyring, Cloudflare DoH, OpenRouter key, `uv`/`pipx`, and OpenCode integration.
+- **Kaggle stuck in `QUEUED`:** Press `Cancel startup` in the TUI (or run `gpu-router down`). `gpu-router` deletes the managed queued kernel (`kaggle kernels delete -y`) and prints the result or a browser link fallback.
+- **Windows `python` opens Microsoft Store:** Use `uv run --no-project --with-editable . python tests/test_router.py` or install `gpu-router` with `uv tool install`.
+- **Linux headless / tiling WM keyring errors:** Ensure `gnome-keyring` or `ksecretd` (KWallet 6) provides `org.freedesktop.secrets` on user D-Bus.
 
 ---
 

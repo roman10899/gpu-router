@@ -15,8 +15,15 @@ venv/
 kaggle.json
 credentials.json
 token.json
+config.json
+config.lock
+cache_jobs.json
+cache_jobs.lock
+colab-keyring.lock
+opencode.lock
 state.json
 state.lock
+*.tmp
 *.bak
 *.pid
 *.log
