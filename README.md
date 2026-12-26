@@ -4,7 +4,6 @@
 
 **Turn free Kaggle (`2× T4`) & Google Colab (`1× T4`) quotas into one fast, persistent OpenAI-compatible LLM endpoint for OpenCode.**
 
-[![CI](https://github.com/roman10899/gpu-router/actions/workflows/ci.yml/badge.svg)](https://github.com/roman10899/gpu-router/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/roman10899/gpu-router)](https://github.com/roman10899/gpu-router/releases)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](#installation)
