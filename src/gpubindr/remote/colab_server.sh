@@ -26,14 +26,49 @@ nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
 
 DRIVER_MAJOR="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -n1 | cut -d. -f1 | tr -d ' ')"
 LLAMA_BIN="$(find "$WORKDIR/llama" -type f -name llama-server -executable 2>/dev/null | head -n1 || true)"
+MODEL_PATH="$WORKDIR/models/$MODEL_FILE"
+
+fast_download() {
+  local url="$1" dst="$2"
+  local tmp="${dst}.part"
+  if command -v aria2c >/dev/null 2>&1; then
+    aria2c -x 16 -s 16 -k 1M --file-allocation=none --allow-overwrite=true \
+      --continue=true --summary-interval=0 --console-log-level=warn \
+      --max-tries=5 --retry-wait=3 -d "$(dirname "$tmp")" -o "$(basename "$tmp")" "$url"
+  else
+    curl -fSLsS --retry 5 --retry-delay 3 -C - -o "$tmp" "$url"
+  fi
+  mv -f "$tmp" "$dst"
+}
+
+# Start model download IN PARALLEL with llama.cpp binary fetch/extract
+MODEL_DL_PID=""
+BIN_PID=""
+CRT_PID=""
+trap 'kill ${MODEL_DL_PID:-} ${BIN_PID:-} ${CRT_PID:-} 2>/dev/null || true' EXIT
+NEED_MODEL=0
+if [ ! -s "$MODEL_PATH" ] || [ "$(stat -c%s "$MODEL_PATH" 2>/dev/null || echo 0)" -lt 104857600 ]; then
+  NEED_MODEL=1
+  rm -f "$WORKDIR/models/"*.gguf "$WORKDIR/models/"*.part
+  echo "[colab] Downloading $MODEL_FILE (parallel)..."
+  (
+    fast_download "https://huggingface.co/${HF_REPO}/resolve/main/${MODEL_FILE}" "$MODEL_PATH"
+    echo "[colab] Downloaded $MODEL_FILE"
+  ) &
+  MODEL_DL_PID=$!
+fi
 
 if [ -z "$LLAMA_BIN" ]; then
   if [ "${DRIVER_MAJOR:-0}" -ge 570 ]; then
     echo "[colab] Installing prebuilt llama.cpp ${LLAMA_TAG} (CUDA 12.8)..."
-    curl -fSL --retry 5 --retry-delay 3 -o "$WORKDIR/llama.tgz.part" "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz"
-    mv -f "$WORKDIR/llama.tgz.part" "$WORKDIR/llama.tgz"
-    curl -fSL --retry 5 --retry-delay 3 -o "$WORKDIR/cudart.tgz.part" "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/cudart-llama-${LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz"
-    mv -f "$WORKDIR/cudart.tgz.part" "$WORKDIR/cudart.tgz"
+    fast_download "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz" "$WORKDIR/llama.tgz" &
+    BIN_PID=$!
+    fast_download "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/cudart-llama-${LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz" "$WORKDIR/cudart.tgz" &
+    CRT_PID=$!
+    wait "$BIN_PID"
+    BIN_PID=""
+    wait "$CRT_PID"
+    CRT_PID=""
     tar -xzf "$WORKDIR/llama.tgz" -C "$WORKDIR/llama"
     tar -xzf "$WORKDIR/cudart.tgz" -C "$WORKDIR/llama"
     rm -f "$WORKDIR/llama.tgz" "$WORKDIR/cudart.tgz"
@@ -50,14 +85,11 @@ if [ -z "$LLAMA_BIN" ]; then
   fi
 fi
 
-MODEL_PATH="$WORKDIR/models/$MODEL_FILE"
-if [ ! -s "$MODEL_PATH" ] || [ "$(stat -c%s "$MODEL_PATH" 2>/dev/null || echo 0)" -lt 104857600 ]; then
-  rm -f "$WORKDIR/models/"*.gguf "$WORKDIR/models/"*.part
-  echo "[colab] Downloading $MODEL_FILE ..."
-  curl -fSL --retry 5 --retry-delay 3 -C - -o "${MODEL_PATH}.part" \
-    "https://huggingface.co/${HF_REPO}/resolve/main/${MODEL_FILE}"
-  mv -f "${MODEL_PATH}.part" "$MODEL_PATH"
+if [ "$NEED_MODEL" -eq 1 ]; then
+  wait "$MODEL_DL_PID"
+  MODEL_DL_PID=""
 fi
+trap - EXIT
 
 pkill -f "llama-server" 2>/dev/null || true
 pkill -f "colab_control_proxy.py" 2>/dev/null || true

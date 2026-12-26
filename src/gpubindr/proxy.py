@@ -64,7 +64,7 @@ from gpubindr.config import (
 )
 from gpubindr.logging_utils import get_logger
 from gpubindr.opencode import sync_opencode_context_if_registered
-from gpubindr.platform_utils import rewrite_url_with_doh
+from gpubindr.platform_utils import configure_stdio_utf8, rewrite_url_with_doh
 from gpubindr.proxy_client import (  # noqa: F401
     PROXY_LOG,
     _control_auth_headers,
@@ -790,11 +790,18 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
                         payload = {}
                 st = load_state()
                 resume_p = None
-                if st.pending and st.pending.provider == "kaggle" and st.pending.kernel_id and payload.get("resume", True):
+                req_provider = str(payload.get("provider") or "auto")
+                if (
+                    st.pending
+                    and st.pending.provider == "kaggle"
+                    and st.pending.kernel_id
+                    and req_provider in ("auto", "kaggle")
+                    and payload.get("resume", True)
+                ):
                     resume_p = st.pending
                 launched = _launch_background_start(
                     model_key=payload.get("model"),
-                    provider=str(payload.get("provider") or "auto"),
+                    provider=req_provider,
                     account_name=payload.get("account"),
                     ctx=payload.get("ctx"),
                     cache_auto=bool(payload.get("cache_auto", False)),
@@ -1048,6 +1055,7 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
 
 
 def run_proxy_forever() -> None:
+    configure_stdio_utf8()
     cfg = load_config()
     cfg_ref = {"cfg": cfg}
     shared_client = _make_shared_client()

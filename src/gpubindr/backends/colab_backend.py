@@ -525,7 +525,7 @@ def start_colab(
                             _update_colab_pending(acc.name, phase="provisioning", message=line[:110])
                             if on_progress:
                                 on_progress(line[:110])
-                        elif "%" in line:
+                        elif "%" in line and "% Total" not in line and "Dload" not in line:
                             now_m = time.monotonic()
                             if "100%" in line or (now_m - last_pct_at[0]) >= 3.0:
                                 last_pct_at[0] = now_m

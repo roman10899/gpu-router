@@ -304,6 +304,8 @@ class GpuRouterApp(App):
             menu.add_option(Option("■  Cancel         startup", id="stop"))
         elif active is None:
             menu.add_option(Option(f"▸  Start          {cfg.default_kaggle_model}", id="start"))
+            if cfg.colab_accounts and cli_available("colab")[0]:
+                menu.add_option(Option(f"▸  Start Colab    {cfg.default_colab_model}", id="start_colab"))
         else:
             menu.add_option(Option("■  Stop           GPU", id="stop"))
         menu.add_option(Option("◈  Model          choose default", id="models"))
@@ -325,6 +327,9 @@ class GpuRouterApp(App):
         oid = str(event.option.id)
         if oid == "start":
             self._start_auto()
+            self._paint_home()
+        elif oid == "start_colab":
+            self._start_colab_only()
             self._paint_home()
         elif oid == "stop":
             self._stop_active()
@@ -422,17 +427,26 @@ class GpuRouterApp(App):
             return
         self._starting = True
         self._last_start_err = ""
-        self._start_worker()
+        self._start_worker(provider="auto", resume=True)
+
+    def _start_colab_only(self) -> None:
+        st = load_state()
+        if self._starting or (st.active is None and st.pending is not None):
+            self.toast("already starting in background…")
+            return
+        self._starting = True
+        self._last_start_err = ""
+        self._start_worker(provider="colab", resume=False)
 
     @work(thread=True)
-    def _start_worker(self) -> None:
+    def _start_worker(self, provider: str = "auto", resume: bool = True) -> None:
         cfg = load_config()
         try:
             if not ensure_proxy_running(cfg):
                 self._starting = False
                 self.call_from_thread(self.toast, "failed to start local proxy")
                 return
-            resp = request_proxy_start(cfg, resume=True)
+            resp = request_proxy_start(cfg, provider=provider, resume=resume)
             if not resp:
                 self._starting = False
                 self.call_from_thread(self.toast, "proxy rejected start request")
@@ -441,6 +455,8 @@ class GpuRouterApp(App):
                 self.call_from_thread(self.toast, "resumed pending startup (safe to close TUI)")
             elif resp.get("already_starting"):
                 self.call_from_thread(self.toast, "already starting in background")
+            elif provider == "colab":
+                self.call_from_thread(self.toast, "starting Colab only (no Kaggle queue)")
             else:
                 self.call_from_thread(self.toast, "starting in background (safe to close TUI)")
             pstat = get_proxy_status(cfg)

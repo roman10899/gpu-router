@@ -1,24 +1,20 @@
-"""Pytest configuration ensuring every test runs in an isolated GPU_ROUTER_HOME."""
+"""Pytest configuration ensuring every test runs in an isolated GPUBINDR_HOME."""
 
 from __future__ import annotations
 
+import atexit
 import os
+import shutil
 import tempfile
 from pathlib import Path
 
-import pytest
+# Set BEFORE any test module imports `gpubindr.config` so real user config/logs are never touched.
+_PYTEST_HOME_TMP = tempfile.mkdtemp(prefix="gpubindr-pytest-")
+os.environ["GPUBINDR_HOME"] = str(Path(_PYTEST_HOME_TMP) / "home")
 
 
-@pytest.fixture(autouse=True, scope="session")
-def _isolated_router_home():
-    """Never let pytest touch the user's real ~/.config or %APPDATA% gpu-router dir."""
-    with tempfile.TemporaryDirectory(prefix="gpubindr-pytest-") as td:
-        old = os.environ.get("GPUBINDR_HOME")
-        os.environ["GPUBINDR_HOME"] = str(Path(td) / "home")
-        try:
-            yield
-        finally:
-            if old is None:
-                os.environ.pop("GPUBINDR_HOME", None)
-            else:
-                os.environ["GPUBINDR_HOME"] = old
+def _cleanup_pytest_home() -> None:
+    shutil.rmtree(_PYTEST_HOME_TMP, ignore_errors=True)
+
+
+atexit.register(_cleanup_pytest_home)

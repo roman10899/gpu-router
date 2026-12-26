@@ -29,6 +29,7 @@ import subprocess
 import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -127,12 +128,24 @@ def download_file(url: str, dst: Path) -> None:
     tmp = dst.with_suffix(dst.suffix + ".part")
     log(f"Downloading {dst.name} ...")
     t0 = time.time()
-    run_cmd(
-        [
-            "curl", "-fSLsS", "--retry", "5", "--retry-delay", "3",
-            "-C", "-", "-o", str(tmp), url,
-        ]
-    )
+    aria = shutil.which("aria2c")
+    if aria:
+        run_cmd(
+            [
+                aria, "-x", "16", "-s", "16", "-k", "1M",
+                "--file-allocation=none", "--allow-overwrite=true",
+                "--continue=true", "--summary-interval=0",
+                "--console-log-level=warn", "--max-tries=5", "--retry-wait=3",
+                "-d", str(tmp.parent), "-o", tmp.name, url,
+            ]
+        )
+    else:
+        run_cmd(
+            [
+                "curl", "-fSLsS", "--retry", "5", "--retry-delay", "3",
+                "-C", "-", "-o", str(tmp), url,
+            ]
+        )
     tmp.replace(dst)
     sz = dst.stat().st_size / (1024**3)
     dt = max(time.time() - t0, 0.1)
@@ -186,8 +199,11 @@ def install_llama_server(workdir: Path, driver_major: int) -> Path:
         try:
             bin_tgz = workdir / LLAMA_BIN_TGZ
             crt_tgz = workdir / LLAMA_CUDART_TGZ
-            download_file(f"{LLAMA_BASE_URL}/{LLAMA_BIN_TGZ}", bin_tgz)
-            download_file(f"{LLAMA_BASE_URL}/{LLAMA_CUDART_TGZ}", crt_tgz)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_bin = pool.submit(download_file, f"{LLAMA_BASE_URL}/{LLAMA_BIN_TGZ}", bin_tgz)
+                f_crt = pool.submit(download_file, f"{LLAMA_BASE_URL}/{LLAMA_CUDART_TGZ}", crt_tgz)
+                f_bin.result()
+                f_crt.result()
             run_cmd(["tar", "-xzf", str(bin_tgz), "-C", str(llama_dir)])
             run_cmd(["tar", "-xzf", str(crt_tgz), "-C", str(llama_dir)])
             bin_tgz.unlink(missing_ok=True)
@@ -331,6 +347,7 @@ def download_model_files(workdir: Path) -> Path:
     repo = CFG["repo"]
     all_files = [CFG["filename"], *CFG.get("extra_files", [])]
     main_path = models_dir / CFG["filename"]
+    to_download: list[tuple[str, Path]] = []
     for fn in all_files:
         dst = models_dir / fn
         if dst.exists() and dst.stat().st_size > 100 * 1024 * 1024:
@@ -343,9 +360,16 @@ def download_model_files(workdir: Path) -> Path:
             os.symlink(cached_input, dst)
             log(f"Mounted from Kaggle Dataset (0s download!): {cached_input} ({cached_input.stat().st_size / (1024**3):.2f} GiB)")
             continue
-        t0 = time.time()
-        download_file(f"https://huggingface.co/{repo}/resolve/main/{fn}", dst)
-        log(f"Downloaded {fn}: {dst.stat().st_size / (1024**3):.2f} GiB in {time.time() - t0:.1f}s")
+        to_download.append((fn, dst))
+    if to_download:
+        with ThreadPoolExecutor(max_workers=min(len(to_download), 4)) as pool:
+            futs = [
+                (fn, dst, pool.submit(download_file, f"https://huggingface.co/{repo}/resolve/main/{fn}", dst))
+                for fn, dst in to_download
+            ]
+            for fn, dst, fut in futs:
+                fut.result()
+                log(f"Ready {fn}: {dst.stat().st_size / (1024**3):.2f} GiB")
     return main_path
 
 
@@ -418,18 +442,16 @@ def redact_cmd(cmd: list[str]) -> str:
     return " ".join(masked)
 
 
-def smoke_tests(api_key: str, model_alias: str, llama_log: Path | None = None) -> None:
-    """Non-fatal startup smoke tests: logs warm speed & tool-calling without killing a healthy server."""
+def warmup_llama(api_key: str, model_alias: str, llama_log: Path | None = None) -> None:
+    """Fast 8-token warmup (absorbs first-prompt CUDA JIT + lazy n-gram table fault-in)."""
     base = f"http://127.0.0.1:{LLAMA_PORT}"
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
-
-    # 1a. Warmup call (absorbs first-prompt CUDA JIT compilation + lazy n-gram table fault-in)
     try:
         payload = json.dumps(
             {
                 "model": model_alias,
-                "messages": [{"role": "user", "content": "Reply with OK and 2+2 in one short line."}],
-                "max_tokens": 32,
+                "messages": [{"role": "user", "content": "OK"}],
+                "max_tokens": 8,
                 "temperature": 0.0,
             }
         ).encode()
@@ -444,6 +466,15 @@ def smoke_tests(api_key: str, model_alias: str, llama_log: Path | None = None) -
         log(f"Smoke #1 warmup WARN: {exc}")
         if llama_log and llama_log.exists():
             log("[llama tail]\n" + llama_log.read_text(encoding="utf-8", errors="replace")[-1200:])
+
+
+def smoke_probes_background(api_key: str, model_alias: str) -> None:
+    """Run speed & tool-call probes asynchronously AFTER emit_ready (skipped if user is active)."""
+    with _STATE_LOCK:
+        if _RUNTIME["active_requests"] > 0 or _RUNTIME["request_count"] > 0:
+            return
+    base = f"http://127.0.0.1:{LLAMA_PORT}"
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
 
     # 1b. Post-warmup decode throughput probe (accurate tok/s)
     try:
@@ -468,6 +499,10 @@ def smoke_tests(api_key: str, model_alias: str, llama_log: Path | None = None) -
         log(f"Smoke #1b speed OK (decode={tps:.1f} tok/s, {toks} toks in {dt:.2f}s)")
     except Exception as exc:
         log(f"Smoke #1b speed WARN: {exc}")
+
+    with _STATE_LOCK:
+        if _RUNTIME["active_requests"] > 0 or _RUNTIME["request_count"] > 0:
+            return
 
     # 2. Tool-call JSON smoke test (critical for OpenCode)
     try:
@@ -504,6 +539,12 @@ def smoke_tests(api_key: str, model_alias: str, llama_log: Path | None = None) -
     except Exception as exc:
         _RUNTIME["tool_call_ok"] = False
         log(f"Smoke #2 tool-call WARN: {exc}")
+
+
+def smoke_tests(api_key: str, model_alias: str, llama_log: Path | None = None) -> None:
+    """Non-fatal startup smoke tests: warmup + speed & tool-calling probes."""
+    warmup_llama(api_key, model_alias, llama_log=llama_log)
+    smoke_probes_background(api_key, model_alias)
 
 
 class ControlProxyHandler(BaseHTTPRequestHandler):
@@ -713,7 +754,15 @@ def main() -> None:
 
     need_disk = float(CFG["vram_gb"]) + float(CFG.get("ram_table_gb", 0.0)) + 5.0
     workdir = pick_workdir(need_disk)
-    llama_bin = install_llama_server(workdir, driver_major)
+
+    # Fetch llama.cpp, model weights, and cloudflared IN PARALLEL
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_llama = pool.submit(install_llama_server, workdir, driver_major)
+        f_model = pool.submit(download_model_files, workdir)
+        f_cf = pool.submit(install_cloudflared, workdir)
+        llama_bin = f_llama.result()
+        model_path = f_model.result()
+        cf_bin = f_cf.result()
 
     help_res = subprocess.run(
         [str(llama_bin), "--help"],
@@ -724,10 +773,8 @@ def main() -> None:
     )
     help_text = help_res.stdout + "\n" + help_res.stderr
 
-    model_path = download_model_files(workdir)
     # Start background upload to private Kaggle Dataset IN PARALLEL with llama-server loading
     start_cache_uploads(workdir)
-    cf_bin = install_cloudflared(workdir)
 
     api_key = f"sk-kr-{secrets.token_urlsafe(18)}"
     _RUNTIME["api_key"] = api_key
@@ -771,11 +818,21 @@ def main() -> None:
 
     cf_proc = None
     try:
-        wait_for_llama(llama_proc, llama_log, timeout_s=360)
-        smoke_tests(api_key, CFG["alias"], llama_log=llama_log)
-        cf_proc, tunnel_url = start_tunnel(cf_bin, cf_log)
+        # Start Cloudflare Quick Tunnel IN PARALLEL with llama-server loading
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_wait = pool.submit(wait_for_llama, llama_proc, llama_log, 360)
+            f_tun = pool.submit(start_tunnel, cf_bin, cf_log)
+            f_wait.result()
+            cf_proc, tunnel_url = f_tun.result()
+        warmup_llama(api_key, CFG["alias"], llama_log=llama_log)
         _RUNTIME["last_request_at"] = time.time()
         emit_ready(tunnel_url, api_key)
+        # Run speed & tool-call probes asynchronously so users aren't blocked waiting for them
+        threading.Thread(
+            target=smoke_probes_background,
+            args=(api_key, CFG["alias"]),
+            daemon=True,
+        ).start()
 
         deadline = time.time() + float(CFG["max_hours"]) * 3600
         idle_limit_s = float(CFG["idle_minutes"]) * 60

@@ -37,19 +37,21 @@ def test_tui_speed_and_screens() -> None:
             async with app.run_test(size=(100, 30)) as pilot:
                 first_frame_ms = (time.perf_counter() - t0) * 1000
                 assert first_frame_ms < 2000
-                await pilot.press("down", "enter")
-                await pilot.pause(0.05)
-                assert isinstance(app.screen, ModelsScreen)
-                await pilot.press("escape", "down", "enter")
-                await pilot.pause(0.05)
-                assert isinstance(app.screen, AccountsScreen)
-                await pilot.press("escape", "down", "enter")
-                await pilot.pause(0.05)
-                assert isinstance(app.screen, SettingsScreen)
-                await pilot.press("escape", "down", "down", "down", "enter")
-                await pilot.pause(0.05)
-                assert isinstance(app.screen, LogsScreen)
-                await pilot.press("escape", "q")
+                menu = app.query_one("#menu")
+                ids = [str(menu.get_option_at_index(i).id) for i in range(menu.option_count)]
+                for oid, cls in [
+                    ("models", ModelsScreen),
+                    ("accounts", AccountsScreen),
+                    ("settings", SettingsScreen),
+                    ("logs", LogsScreen),
+                ]:
+                    menu.highlighted = ids.index(oid)
+                    await pilot.press("enter")
+                    await pilot.pause(0.05)
+                    assert isinstance(app.screen, cls)
+                    await pilot.press("escape")
+                    await pilot.pause(0.05)
+                await pilot.press("q")
                 assert RouterConfig().idle_minutes == 120
 
     asyncio.run(run())
@@ -160,3 +162,38 @@ def test_tui_shows_pending_queued_state() -> None:
     finally:
         clear_pending_upgrade()
         save_state(orig)
+
+
+def test_tui_start_colab_only_button() -> None:
+    from gpubindr.config import ColabAccount, load_config, update_config
+
+    orig_cfg = load_config()
+    orig_state = load_state()
+    acc = ColabAccount(name="gc1", session_config="/tmp/gc1.json", keyring_account="gc1")
+    update_config(lambda c: setattr(c, "colab_accounts", [acc]))
+    update_state(lambda s: (setattr(s, "active", None), setattr(s, "pending", None)))
+    try:
+        async def run() -> None:
+            app = GpuRouterApp()
+            m1, m2, m3, m4, m5, m6 = _tui_mocks()
+            with (
+                m1, m2, m3, m4, m5, m6,
+                patch("gpubindr.tui.cli_available", return_value=(True, "colab")),
+                patch("gpubindr.tui.request_proxy_start", return_value={"ok": True, "launched": True}) as m_req,
+            ):
+                async with app.run_test(size=(100, 30)) as pilot:
+                    await pilot.pause(0.05)
+                    menu = app.query_one("#menu")
+                    ids = [str(menu.get_option_at_index(i).id) for i in range(menu.option_count)]
+                    assert "start_colab" in ids
+                    menu.highlighted = ids.index("start_colab")
+                    await pilot.press("enter")
+                    await pilot.pause(0.15)
+                    m_req.assert_called_once()
+                    _, kw = m_req.call_args
+                    assert kw.get("provider") == "colab" and kw.get("resume") is False
+
+        asyncio.run(run())
+    finally:
+        save_state(orig_state)
+        update_config(lambda c: setattr(c, "colab_accounts", orig_cfg.colab_accounts))
