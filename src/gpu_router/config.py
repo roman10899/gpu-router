@@ -27,6 +27,8 @@ STATE_PATH = CONFIG_DIR / "state.json"
 STATE_LOCK_PATH = CONFIG_DIR / "state.lock"
 CACHE_JOBS_PATH = CONFIG_DIR / "cache_jobs.json"
 CACHE_JOBS_LOCK_PATH = CONFIG_DIR / "cache_jobs.lock"
+PENDING_UPGRADE_PATH = CONFIG_DIR / "pending_upgrade.json"
+PENDING_UPGRADE_LOCK_PATH = CONFIG_DIR / "pending_upgrade.lock"
 KAGGLE_ACCOUNTS_DIR = CONFIG_DIR / "kaggle"
 COLAB_ACCOUNTS_DIR = CONFIG_DIR / "colab"
 LOGS_DIR = CONFIG_DIR / "logs"
@@ -135,6 +137,8 @@ class RouterConfig(BaseModel):
     auto_failover: bool = True
     auto_rotate_quota: bool = True
     auto_cache_kaggle: bool = False
+    bridge_colab_on_queue: bool = True
+    queue_bridge_delay_s: int = 25
     quota_check_interval_s: int = 180
     kaggle_dataset_cache: dict[str, str] = Field(default_factory=dict)  # "account:model_key" -> owner/dataset-slug
     kaggle_accounts: list[KaggleAccount] = Field(default_factory=list)
@@ -161,6 +165,16 @@ class RouterState(BaseModel):
     last_request_at: float = 0.0
     total_requests: int = 0
     history: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class PendingKaggleUpgrade(BaseModel):
+    account_name: str
+    username: str = ""
+    kernel_id: str
+    model_key: str
+    ctx: int = 32768
+    queued_at: float = 0.0
+    stream_started: bool = False
 
 
 def ensure_dirs() -> None:
@@ -300,6 +314,41 @@ def find_kaggle_account(cfg: RouterConfig, name: str) -> KaggleAccount | None:
 
 def find_colab_account(cfg: RouterConfig, name: str) -> ColabAccount | None:
     return next((a for a in cfg.colab_accounts if a.name == name), None)
+
+
+def load_pending_upgrade() -> PendingKaggleUpgrade | None:
+    ensure_dirs()
+    with file_lock(PENDING_UPGRADE_LOCK_PATH):
+        if not PENDING_UPGRADE_PATH.exists():
+            return None
+        try:
+            raw = PENDING_UPGRADE_PATH.read_text(encoding="utf-8").strip()
+            if not raw:
+                return None
+            return PendingKaggleUpgrade.model_validate(json.loads(raw))
+        except Exception:
+            return None
+
+
+def save_pending_upgrade(pending: PendingKaggleUpgrade) -> None:
+    ensure_dirs()
+    with file_lock(PENDING_UPGRADE_LOCK_PATH):
+        _atomic_write_json(PENDING_UPGRADE_PATH, pending.model_dump())
+
+
+def clear_pending_upgrade() -> PendingKaggleUpgrade | None:
+    ensure_dirs()
+    with file_lock(PENDING_UPGRADE_LOCK_PATH):
+        prev = None
+        if PENDING_UPGRADE_PATH.exists():
+            try:
+                raw = PENDING_UPGRADE_PATH.read_text(encoding="utf-8").strip()
+                if raw:
+                    prev = PendingKaggleUpgrade.model_validate(json.loads(raw))
+            except Exception:
+                pass
+            PENDING_UPGRADE_PATH.unlink(missing_ok=True)
+        return prev
 
 
 def cache_key_for(account_name: str, model_key: str) -> str:

@@ -22,11 +22,16 @@ from gpu_router.config import (
     CACHE_JOBS_PATH,
     ActiveUpstream,
     KaggleAccount,
+    PendingKaggleUpgrade,
     RouterConfig,
     LOGS_DIR,
     _atomic_write_json,
     cache_key_for,
+    clear_pending_upgrade,
+    find_kaggle_account,
     get_cached_dataset,
+    load_pending_upgrade,
+    save_pending_upgrade,
     update_config,
 )
 from gpu_router.platform_utils import file_lock, find_cli, is_pid_alive, rewrite_url_with_doh, spawn_detached_kwargs, terminate_pid
@@ -36,6 +41,16 @@ REMOTE_SCRIPT_PATH = Path(__file__).resolve().parent.parent / "remote" / "kaggle
 
 class StartCancelled(RuntimeError):
     """Raised when Kaggle kernel startup or quota rotation is cancelled by the user."""
+
+
+class KaggleQueuedBridge(RuntimeError):
+    """Raised when a Kaggle kernel stays QUEUED past `bridge_after_s` so Colab can bridge."""
+
+    def __init__(self, pending: PendingKaggleUpgrade) -> None:
+        super().__init__(
+            f"Kaggle kernel {pending.kernel_id} is still QUEUED; bridging with Colab while waiting."
+        )
+        self.pending = pending
 
 
 def _kaggle_bin() -> str:
@@ -664,6 +679,7 @@ def start_kaggle(
     on_progress: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
     cache_auto: bool = False,
+    bridge_after_s: int | None = None,
 ) -> ActiveUpstream:
     ctx_val = ctx or model.default_ctx
     total_gb = model.vram_gb + model.ram_table_gb
@@ -773,6 +789,18 @@ def start_kaggle(
                 ).stdout.strip()
                 st_up = st.upper()
                 if "QUEUED" in st_up:
+                    if bridge_after_s is not None and (time.time() - t0) >= bridge_after_s:
+                        raise KaggleQueuedBridge(
+                            PendingKaggleUpgrade(
+                                account_name=account.name,
+                                username=username,
+                                kernel_id=kernel_id,
+                                model_key=model.key,
+                                ctx=ctx_val,
+                                queued_at=t0,
+                                stream_started=False,
+                            )
+                        )
                     msg = "Waiting in Kaggle GPU queue (QUEUED)..."
                     if msg != last_status:
                         last_status = msg
@@ -949,6 +977,67 @@ def parse_latest_ready_from_log(log_path: Path) -> dict | None:
             return json.loads(matches[-1])
     except Exception:
         pass
+    return None
+
+
+def poll_pending_kaggle_upgrade(cfg: RouterConfig) -> ActiveUpstream | None:
+    """Advance a queued Kaggle kernel in the background; return ActiveUpstream when READY."""
+    pending = load_pending_upgrade()
+    if pending is None:
+        return None
+    acc = find_kaggle_account(cfg, pending.account_name)
+    if acc is None or not acc.enabled:
+        clear_pending_upgrade()
+        return None
+
+    ensure_fresh_kaggle_token(acc)
+    try:
+        st_out = subprocess.run(
+            [_kaggle_bin(), "kernels", "status", pending.kernel_id],
+            env=_account_env(acc),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        ).stdout.strip()
+    except Exception:
+        return None
+
+    st_up = st_out.upper()
+    if "QUEUED" in st_up:
+        return None
+
+    if any(k in st_up for k in ("ERROR", "CANCEL", "COMPLETE")):
+        stop_kaggle_log_stream(acc.name)
+        clear_pending_upgrade()
+        print(f"[bridge] Pending Kaggle kernel {pending.kernel_id} ended ({st_out}); staying on current backend.", flush=True)
+        return None
+
+    log_file = LOGS_DIR / f"kaggle-{acc.name}.log"
+    if "RUNNING" in st_up and not pending.stream_started:
+        log_file.write_text("", encoding="utf-8")
+        ensure_kaggle_log_stream(acc, pending.kernel_id)
+        pending.stream_started = True
+        save_pending_upgrade(pending)
+        print(f"[bridge] Pending Kaggle kernel {pending.kernel_id} is now RUNNING — streaming logs...", flush=True)
+
+    if pending.stream_started:
+        ensure_kaggle_log_stream(acc, pending.kernel_id)
+        payload = parse_latest_ready_from_log(log_file)
+        if payload and payload.get("url") and payload.get("api_key"):
+            clear_pending_upgrade()
+            return ActiveUpstream(
+                provider="kaggle",
+                account_name=acc.name,
+                username=pending.username or acc.username,
+                kernel_id=pending.kernel_id,
+                model_key=str(payload.get("model_key", pending.model_key)),
+                model_alias=str(payload.get("model", pending.model_key)),
+                url=str(payload["url"]).rstrip("/"),
+                api_key=str(payload["api_key"]),
+                ctx=int(payload.get("ctx", pending.ctx)),
+                started_at=time.time(),
+                is_fallback=False,
+            )
     return None
 
 

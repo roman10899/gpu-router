@@ -51,6 +51,7 @@ from gpu_router.config import (
     find_colab_account,
     find_kaggle_account,
     load_config,
+    load_pending_upgrade,
     load_state,
     resolve_openrouter_api_key,
     save_config,
@@ -451,6 +452,7 @@ class SettingsScreen(Screen):
         ol.add_option(Option(f"◷  Idle auto-stop      {_fmt_idle(cfg.idle_minutes)}", id="idle"))
         ol.add_option(Option(f"▤  Auto-cache Kaggle   {'on' if cfg.auto_cache_kaggle else 'off'}", id="auto_cache"))
         ol.add_option(Option(f"↻  Auto-rotate quota   {'on' if cfg.auto_rotate_quota else 'off'}", id="auto_rotate"))
+        ol.add_option(Option(f"⇄  Colab queue bridge  {'on' if cfg.bridge_colab_on_queue else 'off'} [exp]", id="bridge"))
         ol.add_option(Option(f"◈  Require proxy auth  {'on' if cfg.require_proxy_auth else 'off'}", id="proxy_auth"))
         ol.highlighted = min(prev, ol.option_count - 1)
 
@@ -478,6 +480,11 @@ class SettingsScreen(Screen):
             reload_proxy_config(updated)
             self._populate()
             self.app.toast(f"auto-rotate → {'on' if updated.auto_rotate_quota else 'off'}")  # type: ignore[attr-defined]
+        elif oid == "bridge":
+            updated = update_config(lambda c: setattr(c, "bridge_colab_on_queue", not c.bridge_colab_on_queue))
+            reload_proxy_config(updated)
+            self._populate()
+            self.app.toast(f"colab bridge → {'on' if updated.bridge_colab_on_queue else 'off'}")  # type: ignore[attr-defined]
         elif oid == "proxy_auth":
             updated = update_config(lambda c: setattr(c, "require_proxy_auth", not c.require_proxy_auth))
             reload_proxy_config(updated)
@@ -707,6 +714,9 @@ class GpuRouterApp(App):
             t.append("✓ gpu-router/uncensored", style="#7ee787")
         else:
             t.append(f"{oc['model'] or 'unset'}", style="#737373")
+        pending_up = load_pending_upgrade()
+        if pending_up is not None:
+            t.append(f"\nqueued   kaggle/{pending_up.account_name} · {pending_up.model_key}", style="#fab283")
         status_w.update(t)
 
         prev = menu.highlighted or 0

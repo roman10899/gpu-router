@@ -24,13 +24,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 
+from gpu_router.backends.colab_backend import stop_colab
 from gpu_router.backends.kaggle_backend import (
     StartCancelled,
     ensure_kaggle_log_stream,
     fetch_account_quota,
+    poll_pending_kaggle_upgrade,
     process_pending_cache_jobs,
     select_best_account,
     start_kaggle,
+    stop_kaggle_log_stream,
     stop_kaggle_remote,
     sync_active_kaggle_url,
 )
@@ -42,12 +45,15 @@ from gpu_router.config import (
     ActiveUpstream,
     RouterConfig,
     RouterState,
+    clear_pending_upgrade,
     find_kaggle_account,
     load_config,
+    load_pending_upgrade,
     load_state,
     update_config,
     update_state,
 )
+from gpu_router.opencode import sync_opencode_context_if_registered
 from gpu_router.platform_utils import is_pid_alive, rewrite_url_with_doh, spawn_detached_kwargs, terminate_pid
 
 PROXY_LOG = LOGS_DIR / "proxy.log"
@@ -198,6 +204,28 @@ def _make_shared_client() -> httpx.Client:
     )
 
 
+def _promote_pending_kaggle_if_ready(cfg: RouterConfig) -> bool:
+    """Promote a queued Kaggle kernel to active once ready, shutting down any Colab bridge."""
+    new_up = poll_pending_kaggle_upgrade(cfg)
+    if new_up is None:
+        return False
+    prev = load_state().active
+    update_state(lambda s: setattr(s, "active", new_up))
+    _ROTATE_CANCEL.clear()
+    try:
+        sync_opencode_context_if_registered(cfg, new_up.ctx)
+    except Exception:
+        pass
+    print(f"[bridge] Promoted active backend -> kaggle/{new_up.account_name} ({new_up.url})", flush=True)
+    if prev and prev.provider == "colab":
+        print(f"[bridge] Stopping temporary Colab bridge ({prev.account_name})...", flush=True)
+        try:
+            stop_colab(cfg, active=prev)
+        except Exception as exc:
+            print(f"[bridge] Warning stopping Colab bridge: {exc}", flush=True)
+    return True
+
+
 def _start_background_watchers(cfg_ref: dict[str, RouterConfig], stop_evt: threading.Event) -> None:
     def _metrics_flusher() -> None:
         while not stop_evt.wait(2.0):
@@ -218,11 +246,16 @@ def _start_background_watchers(cfg_ref: dict[str, RouterConfig], stop_evt: threa
 
     def _url_rotation_watcher() -> None:
         while not stop_evt.wait(8.0):
+            cfg = load_config()
+            # Promote any queued Kaggle kernel that bridged onto Colab
+            try:
+                _promote_pending_kaggle_if_ready(cfg)
+            except Exception as exc:
+                print(f"[bridge] Poll error: {exc}", flush=True)
             st = load_state()
             active = st.active
             if not active or active.provider != "kaggle":
                 continue
-            cfg = load_config()
             acc = find_kaggle_account(cfg, active.account_name)
             if acc and active.kernel_id:
                 try:
@@ -321,6 +354,7 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
 
             if self.path == "/__router/status" and self.command == "GET":
                 st = _get_cached_state()
+                pending_up = load_pending_upgrade()
                 with _METRICS_LOCK:
                     pending = _MEM_METRICS["total_requests"]
                 self._send_json(
@@ -330,6 +364,7 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
                         "pid": os.getpid(),
                         "rotating": _ROTATING.is_set(),
                         "rotation_cancelled": _ROTATE_CANCEL.is_set(),
+                        "pending_upgrade": pending_up.model_dump() if pending_up else None,
                         "total_requests": st.total_requests + pending,
                         "last_request_at": max(st.last_request_at, _MEM_METRICS["last_request_at"]),
                         "active": st.active.model_dump(exclude={"api_key"}) if st.active else None,
@@ -345,8 +380,12 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
             if self.path == "/__router/cancel-rotate" and self.command == "POST":
                 was_rotating = _ROTATING.is_set()
                 _ROTATE_CANCEL.set()
+                cleared = clear_pending_upgrade()
+                if cleared is not None:
+                    stop_kaggle_log_stream(cleared.account_name)
+                    print(f"[bridge] Cleared pending Kaggle upgrade ({cleared.kernel_id}).", flush=True)
                 print(f"[proxy] Rotation cancel requested (was_rotating={was_rotating}).", flush=True)
-                self._send_json(200, {"ok": True, "was_rotating": was_rotating})
+                self._send_json(200, {"ok": True, "was_rotating": was_rotating, "cleared_pending": cleared is not None})
                 return True
 
             if self.path == "/__router/reset-rotate" and self.command == "POST":

@@ -512,6 +512,104 @@ def test_doh_rewrite_and_key_redaction() -> None:
     print("PASS: trycloudflare DoH URL rewrite (SNI+Host) + --api-key log redaction")
 
 
+def test_colab_bridge_queue_promotion_and_cancel() -> None:
+    import subprocess
+    from gpu_router.backends.kaggle_backend import poll_pending_kaggle_upgrade
+    from gpu_router.config import (
+        LOGS_DIR,
+        PendingKaggleUpgrade,
+        clear_pending_upgrade,
+        load_pending_upgrade,
+        save_pending_upgrade,
+    )
+    from gpu_router.proxy import _promote_pending_kaggle_if_ready
+
+    orig_state = load_state()
+    orig_pending = load_pending_upgrade()
+    cfg = RouterConfig(
+        kaggle_accounts=[KaggleAccount(name="ktest", username="u1", config_dir="/tmp/ktest")],
+        colab_accounts=[ColabAccount(name="ctest", session_config="/tmp/c.json", keyring_account="ctest")],
+    )
+    pending = PendingKaggleUpgrade(
+        account_name="ktest", username="u1", kernel_id="u1/gpu-router-2t4",
+        model_key="qwen4-35b", ctx=32768, queued_at=time.time(),
+    )
+    log_file = LOGS_DIR / "kaggle-ktest.log"
+    try:
+        # 1. QUEUED -> stays pending
+        save_pending_upgrade(pending)
+        q_proc = subprocess.CompletedProcess([], 0, 'u1/gpu-router-2t4 has status "KernelWorkerStatus.QUEUED"', "")
+        with (
+            patch("gpu_router.backends.kaggle_backend.ensure_fresh_kaggle_token"),
+            patch("gpu_router.backends.kaggle_backend.subprocess.run", return_value=q_proc),
+        ):
+            assert poll_pending_kaggle_upgrade(cfg) is None
+            assert load_pending_upgrade() is not None
+
+        # 2. RUNNING + GPU_ROUTER_READY -> promotes from Colab to Kaggle & stops Colab
+        update_state(lambda s: setattr(
+            s, "active",
+            ActiveUpstream(provider="colab", account_name="ctest", model_key="qwen3-14b", model_alias="q14", url="http://127.0.0.1:18190", api_key="ck", ctx=16384),
+        ))
+        r_proc = subprocess.CompletedProcess([], 0, 'u1/gpu-router-2t4 has status "KernelWorkerStatus.RUNNING"', "")
+        def _fake_stream(_acc, _kid):
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            log_file.write_text(
+                '=== GPU_ROUTER_READY ===\n'
+                '{"model_key":"qwen4-35b","model":"qwen4-35b-a3b-heretic","ctx":32768,"url":"https://demo.trycloudflare.com","api_key":"kk"}\n'
+                '=== END_GPU_ROUTER_READY ===\n',
+                encoding="utf-8",
+            )
+            return log_file
+        with (
+            patch("gpu_router.backends.kaggle_backend.ensure_fresh_kaggle_token"),
+            patch("gpu_router.backends.kaggle_backend.subprocess.run", return_value=r_proc),
+            patch("gpu_router.backends.kaggle_backend.ensure_kaggle_log_stream", side_effect=_fake_stream),
+            patch("gpu_router.proxy.stop_colab") as m_stop_colab,
+            patch("gpu_router.proxy.sync_opencode_context_if_registered"),
+        ):
+            assert _promote_pending_kaggle_if_ready(cfg) is True
+            m_stop_colab.assert_called_once()
+            assert load_pending_upgrade() is None
+            assert load_state().active is not None and load_state().active.provider == "kaggle"
+            assert load_state().active.url == "https://demo.trycloudflare.com"
+
+        # 3. POST /__router/cancel-rotate clears pending upgrade
+        save_pending_upgrade(pending)
+        client = _make_shared_client()
+        px = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler({"cfg": cfg}, client))
+        px_port = px.server_address[1]
+        threading.Thread(target=px.serve_forever, daemon=True).start()
+        try:
+            with patch("gpu_router.proxy.stop_kaggle_log_stream"):
+                rc = httpx.post(f"http://127.0.0.1:{px_port}/__router/cancel-rotate")
+                assert rc.status_code == 200 and rc.json()["cleared_pending"] is True
+                assert load_pending_upgrade() is None
+                httpx.post(f"http://127.0.0.1:{px_port}/__router/reset-rotate")
+        finally:
+            px.shutdown()
+            client.close()
+
+        # 4. ERROR status clears pending upgrade cleanly
+        save_pending_upgrade(pending)
+        e_proc = subprocess.CompletedProcess([], 0, 'u1/gpu-router-2t4 has status "KernelWorkerStatus.ERROR"', "")
+        with (
+            patch("gpu_router.backends.kaggle_backend.ensure_fresh_kaggle_token"),
+            patch("gpu_router.backends.kaggle_backend.subprocess.run", return_value=e_proc),
+            patch("gpu_router.backends.kaggle_backend.stop_kaggle_log_stream"),
+        ):
+            assert poll_pending_kaggle_upgrade(cfg) is None
+            assert load_pending_upgrade() is None
+    finally:
+        log_file.unlink(missing_ok=True)
+        save_state(orig_state)
+        if orig_pending is not None:
+            save_pending_upgrade(orig_pending)
+        else:
+            clear_pending_upgrade()
+    print("PASS: Experimental Colab Bridge (QUEUED -> RUNNING -> promote + stop_colab + cancel)")
+
+
 if __name__ == "__main__":
     test_flock_concurrent_updates()
     test_kaggle_and_colab_account_pools()
@@ -528,4 +626,5 @@ if __name__ == "__main__":
     test_config_lock_and_validation()
     test_kaggle_quota_json_and_arg_filter()
     test_doh_rewrite_and_key_redaction()
-    print("\nALL 15 TESTS PASSED!")
+    test_colab_bridge_queue_promotion_and_cancel()
+    print("\nALL 16 TESTS PASSED!")
