@@ -20,6 +20,12 @@
 > gpu-router         # launch TUI and press Enter on Start
 > ```
 
+<div align="center">
+
+![gpu-router TUI demo](assets/demo.gif)
+
+</div>
+
 ---
 
 ## Architecture
