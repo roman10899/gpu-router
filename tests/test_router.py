@@ -193,6 +193,7 @@ def test_tui_speed_and_screens() -> None:
 
 def test_dataset_cache_staging_and_lookup() -> None:
     import importlib.util
+
     from gpu_router.backends.kaggle_backend import stage_kernel_dir
     with tempfile.TemporaryDirectory() as td:
         kid = stage_kernel_dir(
@@ -214,6 +215,7 @@ def test_dataset_cache_staging_and_lookup() -> None:
 def test_persistent_stream_pid_cleanup() -> None:
     import subprocess
     import sys
+
     from gpu_router.backends.kaggle_backend import _stream_pid_file, stop_kaggle_log_stream
     proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     pf = _stream_pid_file("__test__")
@@ -344,6 +346,7 @@ def test_openrouter_url_and_unicode_rewrite() -> None:
 
 def test_jsonc_and_opencode_key_resolution() -> None:
     import os
+
     from gpu_router.config import resolve_openrouter_api_key, strip_jsonc
 
     raw_jsonc = """
@@ -469,6 +472,7 @@ def test_config_lock_and_validation() -> None:
 
 def test_kaggle_quota_json_and_arg_filter() -> None:
     import importlib.util
+
     from gpu_router.backends.kaggle_backend import parse_kaggle_quota_output, stage_kernel_dir
 
     sample_json = json.dumps([
@@ -494,6 +498,7 @@ def test_kaggle_quota_json_and_arg_filter() -> None:
 
 def test_doh_rewrite_and_key_redaction() -> None:
     import importlib.util
+
     from gpu_router.backends.kaggle_backend import stage_kernel_dir
     from gpu_router.platform_utils import rewrite_url_with_doh
 
@@ -521,6 +526,7 @@ def test_doh_rewrite_and_key_redaction() -> None:
 
 def test_queue_timeout_and_cache_verifying_state() -> None:
     import subprocess
+
     from gpu_router.backends import kaggle_backend as kb
     from gpu_router.config import CONFIG_PATH, _atomic_write_json, config_lock
 
@@ -629,7 +635,7 @@ def test_queue_timeout_and_cache_verifying_state() -> None:
 
 def test_windows_cross_platform_fixes() -> None:
     import os
-    import sys
+
     from gpu_router.backends import colab_backend as cb
     from gpu_router.backends import kaggle_backend as kb
     from gpu_router.platform_utils import configure_stdio_utf8, is_pid_alive
@@ -845,6 +851,7 @@ def test_persistent_proxy_start_and_resume() -> None:
 
     # 4. cancel_kaggle_pending_kernel calls `kaggle kernels delete -y` for managed slug only
     import subprocess
+
     from gpu_router.backends import kaggle_backend as kb
 
     acc = KaggleAccount(name="k1", username="u1", config_dir="/tmp/k1")
@@ -867,6 +874,7 @@ def test_persistent_proxy_start_and_resume() -> None:
 def test_audit_regressions_v013() -> None:
     import importlib.util
     import socket
+
     from gpu_router.backends.kaggle_backend import stage_kernel_dir
     from gpu_router.config import strip_jsonc
 
@@ -940,6 +948,7 @@ def test_audit_regressions_v013() -> None:
 
     # 4. cli config set rejects invalid boolean values instead of silently coercing to False
     from typer.testing import CliRunner
+
     from gpu_router.cli import app as cli_app
 
     runner = CliRunner()

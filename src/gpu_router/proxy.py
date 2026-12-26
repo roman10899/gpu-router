@@ -484,10 +484,10 @@ def _start_background_watchers(cfg_ref: dict[str, RouterConfig], stop_evt: threa
                 _MEM_METRICS["total_requests"] = 0
                 _MEM_METRICS["dirty"] = False
 
-            def _apply(st):
-                st.total_requests += add_reqs
-                if last_at > st.last_request_at:
-                    st.last_request_at = last_at
+            def _apply(st, _add: int = add_reqs, _last: float = last_at):
+                st.total_requests += _add
+                if _last > st.last_request_at:
+                    st.last_request_at = _last
 
             update_state(_apply)
 
@@ -514,9 +514,9 @@ def _start_background_watchers(cfg_ref: dict[str, RouterConfig], stop_evt: threa
                     pass
             updated = sync_active_kaggle_url(active)
             if updated is not None:
-                def _swap(s):
-                    if s.active and s.active.kernel_id == active.kernel_id:
-                        s.active = updated
+                def _swap(s, _kid: str = active.kernel_id, _upd: ActiveUpstream = updated):
+                    if s.active and s.active.kernel_id == _kid:
+                        s.active = _upd
 
                 update_state(_swap)
                 print(f"[proxy] Synced rotated Kaggle URL -> {updated.url}", flush=True)

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import os
 import subprocess
-import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,22 +27,17 @@ from gpu_router.backends.colab_backend import (
     fetch_all_colab_quotas,
     get_colab_remote_status,
     login_colab_account,
-    select_best_colab_account,
-    start_colab,
     stop_colab,
 )
 from gpu_router.backends.kaggle_backend import (
-    StartCancelled,
     fetch_account_quota,
     fetch_all_quotas,
     get_account_username,
     get_kaggle_remote_status,
     read_log_tail,
-    select_best_account,
-    start_kaggle,
     stop_kaggle_remote,
 )
-from gpu_router.catalog import MODELS, ModelProfile, get_model
+from gpu_router.catalog import MODELS, get_model
 from gpu_router.config import (
     KAGGLE_ACCOUNTS_DIR,
     LOGS_DIR,
@@ -67,7 +61,6 @@ from gpu_router.opencode import (
 from gpu_router.platform_utils import (
     PROVIDER_PACKAGES,
     cli_available,
-    find_cli,
     install_provider_cli,
     provider_install_hint,
     safe_chmod,
@@ -1001,8 +994,8 @@ class GpuRouterApp(App):
         cfg = load_config()
         proxy_ok = is_proxy_running(cfg)
         kq = fetch_all_quotas(cfg)
-        rem = sum(q.remaining_hours for a, q in zip(cfg.kaggle_accounts, kq) if q.ok and a.enabled)
-        cap = sum(q.total_hours for a, q in zip(cfg.kaggle_accounts, kq) if q.ok and a.enabled)
+        rem = sum(q.remaining_hours for a, q in zip(cfg.kaggle_accounts, kq, strict=False) if q.ok and a.enabled)
+        cap = sum(q.total_hours for a, q in zip(cfg.kaggle_accounts, kq, strict=False) if q.ok and a.enabled)
         st = load_state()
         rstat = None
         if st.active and st.active.provider == "kaggle":

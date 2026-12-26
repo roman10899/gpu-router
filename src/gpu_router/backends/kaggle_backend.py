@@ -20,18 +20,26 @@ from gpu_router.catalog import ModelProfile
 from gpu_router.config import (
     CACHE_JOBS_LOCK_PATH,
     CACHE_JOBS_PATH,
+    LOGS_DIR,
     ActiveUpstream,
     KaggleAccount,
     PendingStart,
     RouterConfig,
-    LOGS_DIR,
     _atomic_write_json,
     cache_key_for,
     get_cached_dataset,
     update_config,
     update_state,
 )
-from gpu_router.platform_utils import file_lock, find_cli, is_pid_alive, no_window_kwargs, popen_detached, rewrite_url_with_doh, terminate_pid
+from gpu_router.platform_utils import (
+    file_lock,
+    find_cli,
+    is_pid_alive,
+    no_window_kwargs,
+    popen_detached,
+    rewrite_url_with_doh,
+    terminate_pid,
+)
 
 REMOTE_SCRIPT_PATH = Path(__file__).resolve().parent.parent / "remote" / "kaggle_server.py"
 
@@ -626,8 +634,9 @@ def process_pending_cache_jobs(cfg: RouterConfig | None = None) -> list[str]:
                 ensure_fresh_kaggle_token(acc)
                 ds_st = _check_dataset_ready(acc, ref)
                 if "ready" in ds_st:
+                    ck = cache_key_for(acc_name, model_key)
                     update_config(
-                        lambda latest, _ck=cache_key_for(acc_name, model_key), _ref=ref: latest.kaggle_dataset_cache.__setitem__(_ck, _ref)
+                        lambda latest, _ck=ck, _ref=ref: latest.kaggle_dataset_cache.__setitem__(_ck, _ref)
                     )
                     print(f"[cache-auto] Verified READY & linked [{acc_name}] {model_key} -> {ref} (private)", flush=True)
                     finalized.append(ref)

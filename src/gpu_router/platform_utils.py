@@ -147,9 +147,9 @@ def file_lock(lock_path: Path) -> Iterator[None]:
                 try:
                     msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
                     locked = True
-                except OSError:
+                except OSError as exc:
                     if time.monotonic() >= deadline:
-                        raise TimeoutError(f"Could not acquire lock on {lock_path}")
+                        raise TimeoutError(f"Could not acquire lock on {lock_path}") from exc
                     time.sleep(0.05)
             try:
                 yield

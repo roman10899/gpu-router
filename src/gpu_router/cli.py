@@ -65,8 +65,6 @@ from gpu_router.platform_utils import (
     provider_install_hint,
     safe_chmod,
 )
-
-configure_stdio_utf8()
 from gpu_router.proxy import (
     PROXY_LOG,
     cancel_proxy_start_with_message,
@@ -78,6 +76,8 @@ from gpu_router.proxy import (
     run_proxy_forever,
     stop_proxy,
 )
+
+configure_stdio_utf8()
 
 app = typer.Typer(
     name="gpu-router",
@@ -195,7 +195,7 @@ def _print_ready(cfg: RouterConfig, upstream) -> None:
     idle_lbl = f"{cfg.idle_minutes} min auto-shutdown" if cfg.idle_minutes > 0 else "disabled (manual stop only)"
     body.append(idle_lbl, style="yellow")
     if upstream.kernel_id:
-        body.append(f"\nKernel     : ", style="dim")
+        body.append("\nKernel     : ", style="dim")
         body.append(f"https://www.kaggle.com/code/{upstream.kernel_id}")
     console.print(Panel(body, title="[bold green]● gpu-router READY[/bold green]", border_style="green"))
 
@@ -271,7 +271,9 @@ def doctor() -> None:
     """Diagnose local CLIs, auth tokens, DNS/DoH, proxy health, and OpenCode config."""
     import shutil
     from datetime import datetime, timezone
+
     import httpx
+
     from gpu_router.backends.kaggle_backend import ensure_fresh_kaggle_token
     from gpu_router.opencode import get_opencode_status
     from gpu_router.platform_utils import keyring_get
@@ -443,8 +445,8 @@ def quota() -> None:
     total_cap = 0.0
     with console.status("[cyan]Checking Kaggle quotas in parallel...[/cyan]"):
         k_quotas = fetch_all_quotas(cfg)
-    for acc, q in zip(cfg.kaggle_accounts, k_quotas):
-        status = "[green]OK[/green]" if (q.ok and acc.enabled) else ("[dim]disabled[/dim]" if not acc.enabled else f"[red]ERR[/red]")
+    for acc, q in zip(cfg.kaggle_accounts, k_quotas, strict=False):
+        status = "[green]OK[/green]" if (q.ok and acc.enabled) else ("[dim]disabled[/dim]" if not acc.enabled else "[red]ERR[/red]")
         if q.ok and acc.enabled:
             total_rem += q.remaining_hours
             total_cap += q.total_hours
@@ -503,7 +505,7 @@ def up(
             get_model(model)
         except KeyError as exc:
             console.print(f"[red]{exc}[/red]")
-            raise typer.Exit(1)
+            raise typer.Exit(1) from None
 
     if not ensure_proxy_running(cfg):
         console.print(f"[red]Failed to start local proxy. Check {PROXY_LOG}[/red]")
@@ -696,7 +698,7 @@ def status() -> None:
         txt.append(f"{active.provider}", style="bold cyan")
         if active.account_name:
             txt.append(f" ({active.account_name} / {active.username or '?'})")
-        txt.append(f"\nModel      : ", style="dim")
+        txt.append("\nModel      : ", style="dim")
         txt.append(f"{active.model_alias} [ctx={active.ctx}]\n", style="bold green")
         txt.append("Uptime     : ", style="dim")
         txt.append(f"{_fmt_duration(time.time() - active.started_at)}\n")
@@ -818,7 +820,7 @@ def account_add(
         name = validate_account_name(name)
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
-        raise typer.Exit(1)
+        raise typer.Exit(1) from None
     cfg = load_config()
     if provider == "colab":
         if find_colab_account(cfg, name):
@@ -845,7 +847,7 @@ def account_add(
             acc, q = login_colab_account(name, priority=priority)
         except Exception as exc:
             console.print(f"[red]✗ {exc}[/red]")
-            raise typer.Exit(1)
+            raise typer.Exit(1) from None
         cfg.colab_accounts.append(acc)
         save_config(cfg)
         console.print(f"[green]✓ Added colab/{name}[/green] ({'ready' if q.ok else q.error})")
@@ -894,7 +896,7 @@ def account_add(
         if not existed and kdir.exists() and not any(kdir.iterdir()):
             kdir.rmdir()
         console.print(f"[red]✗ Could not launch Kaggle CLI ({kaggle_bin}): {exc}[/red]")
-        raise typer.Exit(1)
+        raise typer.Exit(1) from None
     if res.returncode != 0:
         if not existed and kdir.exists() and not any(kdir.iterdir()):
             kdir.rmdir()
@@ -1050,7 +1052,7 @@ def config_set(key: str = typer.Argument(...), value: str = typer.Argument(...))
         new_cfg = RouterConfig.model_validate(data)
     except Exception as exc:
         console.print(f"[red]Invalid value for '{key}': {exc}[/red]")
-        raise typer.Exit(1)
+        raise typer.Exit(1) from None
 
     save_config(new_cfg)
     reloaded = reload_proxy_config(new_cfg)
@@ -1087,7 +1089,7 @@ def cache_link(
         get_model(model_key)
     except KeyError as exc:
         console.print(f"[red]{exc}[/red]")
-        raise typer.Exit(1)
+        raise typer.Exit(1) from None
     if "/" not in dataset_ref:
         console.print("[red]Expected format: owner/dataset-slug[/red]")
         raise typer.Exit(1)
@@ -1176,7 +1178,7 @@ def cache_prepare(
         m = get_model(model_key)
     except KeyError as exc:
         console.print(f"[red]{exc}[/red]")
-        raise typer.Exit(1)
+        raise typer.Exit(1) from None
     cfg = load_config()
     acc = find_kaggle_account(cfg, account) if account else (cfg.kaggle_accounts[0] if cfg.kaggle_accounts else None)
     user = (acc.username if acc and acc.username else "YOUR_USERNAME")

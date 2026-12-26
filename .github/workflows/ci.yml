@@ -40,6 +40,9 @@ jobs:
                   assert b"\r\n" not in data, f"CRLF found in {p}"
           print("Remote scripts LF check OK")
 
+      - name: Lint (ruff)
+        run: uvx ruff check src tests
+
       - name: Syntax check (compileall)
         run: uv run --python ${{ matrix.python-version }} --no-project python -m compileall -q src tests
 
