@@ -344,3 +344,174 @@ def test_stop_colab_clears_active_before_tunnel_kill_and_prevents_respawn() -> N
             m_spawn.assert_not_called()
     finally:
         save_state(orig_state)
+
+
+def test_colab_bridge_queue_promotion_health_guard_and_cancel() -> None:
+    import subprocess
+
+    from gpubindr.backends.kaggle_backend import (
+        KaggleQueuedBridge,
+        poll_pending_kaggle_upgrade,
+        wait_for_kaggle_ready,
+    )
+    from gpubindr.catalog import get_model
+    from gpubindr.config import (
+        LOGS_DIR,
+        PendingKaggleUpgrade,
+        clear_pending_upgrade,
+        load_pending_upgrade,
+        save_pending_upgrade,
+    )
+    from gpubindr.proxy import _promote_pending_kaggle_if_ready
+
+    orig_state = load_state()
+    orig_pending = load_pending_upgrade()
+    cfg = RouterConfig(
+        kaggle_accounts=[KaggleAccount(name="ktest", username="u1", config_dir="/tmp/ktest")],
+        colab_accounts=[ColabAccount(name="ctest", session_config="/tmp/c.json", keyring_account="ctest")],
+    )
+    k_acc = cfg.kaggle_accounts[0]
+    pending = PendingKaggleUpgrade(
+        account_name="ktest",
+        username="u1",
+        kernel_id="u1/gpu-router-2t4",
+        model_key="qwen4-35b",
+        ctx=32768,
+        queued_at=time.time() - 60,
+    )
+    log_file = LOGS_DIR / "kaggle-ktest.log"
+    try:
+        # 0. wait_for_kaggle_ready raises KaggleQueuedBridge after bridge_after_s
+        q_proc = subprocess.CompletedProcess([], 0, 'u1/gpu-router-2t4 has status "KernelWorkerStatus.QUEUED"', "")
+        with (
+            patch("gpubindr.backends.kaggle_backend.ensure_fresh_kaggle_token"),
+            patch("gpubindr.backends.kaggle_backend.subprocess.run", return_value=q_proc),
+            patch("gpubindr.backends.kaggle_backend.stop_kaggle_log_stream"),
+        ):
+            raised = False
+            try:
+                wait_for_kaggle_ready(
+                    account=k_acc,
+                    username="u1",
+                    kernel_id="u1/gpu-router-2t4",
+                    model=get_model("qwen4-35b"),
+                    ctx_val=32768,
+                    started_at=time.time() - 30,
+                    bridge_after_s=25,
+                )
+            except KaggleQueuedBridge as qb:
+                raised = True
+                assert qb.pending.kernel_id == "u1/gpu-router-2t4"
+                assert qb.pending.phase == "queued"
+            assert raised
+
+        # 1. QUEUED stays pending
+        save_pending_upgrade(pending)
+        with (
+            patch("gpubindr.backends.kaggle_backend.ensure_fresh_kaggle_token"),
+            patch("gpubindr.backends.kaggle_backend.subprocess.run", return_value=q_proc),
+        ):
+            assert poll_pending_kaggle_upgrade(cfg) is None
+            assert load_pending_upgrade() is not None
+
+        # 2. RUNNING + GPU_ROUTER_READY but /health FAIL -> keep Colab active & pending alive
+        colab_active = ActiveUpstream(
+            provider="colab",
+            account_name="ctest",
+            model_key="qwen3-14b",
+            model_alias="q14",
+            url="http://127.0.0.1:18190",
+            api_key="ck",
+            ctx=16384,
+            started_at=time.time() - 10,
+        )
+        update_state(lambda s: setattr(s, "active", colab_active))
+        r_proc = subprocess.CompletedProcess([], 0, 'u1/gpu-router-2t4 has status "KernelWorkerStatus.RUNNING"', "")
+
+        def _fake_stream(_acc, _kid):
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            log_file.write_text(
+                "=== GPU_ROUTER_READY ===\n"
+                '{"model_key":"qwen4-35b","model":"qwen4-35b-a3b-heretic","ctx":32768,"url":"https://demo.trycloudflare.com","api_key":"kk"}\n'
+                "=== END_GPU_ROUTER_READY ===\n",
+                encoding="utf-8",
+            )
+            return log_file
+
+        with (
+            patch("gpubindr.backends.kaggle_backend.ensure_fresh_kaggle_token"),
+            patch("gpubindr.backends.kaggle_backend.subprocess.run", return_value=r_proc),
+            patch("gpubindr.backends.kaggle_backend.ensure_kaggle_log_stream", side_effect=_fake_stream),
+            patch("gpubindr.backends.kaggle_backend.stop_kaggle_log_stream"),
+            patch("gpubindr.backends.kaggle_backend.check_kaggle_upstream_health", return_value=False),
+            patch("gpubindr.proxy.stop_colab") as m_stop_colab,
+        ):
+            assert _promote_pending_kaggle_if_ready(cfg) is False
+            m_stop_colab.assert_not_called()
+            assert load_pending_upgrade() is not None
+            assert load_state().active is not None and load_state().active.provider == "colab"
+
+        # 3. Once /health PASS -> switch state.active to Kaggle FIRST, then stop Colab
+        events: list[str] = []
+
+        def _fake_stop_colab(_cfg, active=None):
+            cur = load_state().active
+            events.append(f"stop_colab:active={cur.provider if cur else None}:prev={active.provider if active else None}")
+            return True
+
+        with (
+            patch("gpubindr.backends.kaggle_backend.ensure_fresh_kaggle_token"),
+            patch("gpubindr.backends.kaggle_backend.subprocess.run", return_value=r_proc),
+            patch("gpubindr.backends.kaggle_backend.ensure_kaggle_log_stream", side_effect=_fake_stream),
+            patch("gpubindr.backends.kaggle_backend.check_kaggle_upstream_health", return_value=True),
+            patch("gpubindr.proxy.stop_colab", side_effect=_fake_stop_colab),
+            patch("gpubindr.proxy.sync_opencode_context_if_registered"),
+        ):
+            assert _promote_pending_kaggle_if_ready(cfg) is True
+            assert events == ["stop_colab:active=kaggle:prev=colab"]
+            assert load_pending_upgrade() is None
+            assert load_state().active is not None and load_state().active.provider == "kaggle"
+            assert load_state().active.url == "https://demo.trycloudflare.com"
+
+        # 4. POST /__router/cancel-rotate clears pending_upgrade & cancels queued Kaggle kernel
+        save_pending_upgrade(pending)
+        client = _make_shared_client()
+        px = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler({"cfg": cfg}, client))
+        px_port = px.server_address[1]
+        threading.Thread(target=px.serve_forever, daemon=True).start()
+        try:
+            rs = httpx.get(f"http://127.0.0.1:{px_port}/__router/status")
+            assert rs.status_code == 200 and rs.json()["pending_upgrade"]["kernel_id"] == "u1/gpu-router-2t4"
+            with (
+                patch("gpubindr.backends.kaggle_backend.stop_kaggle_log_stream") as m_stop_stream,
+                patch("gpubindr.backends.kaggle_backend.cancel_kaggle_pending_kernel", return_value=(True, "Deleted u1/gpu-router-2t4")) as m_cancel,
+            ):
+                rc = httpx.post(f"http://127.0.0.1:{px_port}/__router/cancel-rotate")
+                assert rc.status_code == 200 and rc.json()["cleared_pending"] is True
+                assert "Deleted" in rc.json()["message"]
+                m_stop_stream.assert_called_once_with("ktest")
+                m_cancel.assert_called_once()
+                assert load_pending_upgrade() is None
+                httpx.post(f"http://127.0.0.1:{px_port}/__router/reset-rotate")
+        finally:
+            px.shutdown()
+            client.close()
+
+        # 5. ERROR status clears pending upgrade cleanly
+        save_pending_upgrade(pending)
+        e_proc = subprocess.CompletedProcess([], 0, 'u1/gpu-router-2t4 has status "KernelWorkerStatus.ERROR"', "")
+        with (
+            patch("gpubindr.backends.kaggle_backend.ensure_fresh_kaggle_token"),
+            patch("gpubindr.backends.kaggle_backend.subprocess.run", return_value=e_proc),
+            patch("gpubindr.backends.kaggle_backend.stop_kaggle_log_stream") as m_stop_err,
+        ):
+            assert poll_pending_kaggle_upgrade(cfg) is None
+            assert load_pending_upgrade() is None
+            m_stop_err.assert_called_once_with("ktest")
+    finally:
+        log_file.unlink(missing_ok=True)
+        save_state(orig_state)
+        if orig_pending is not None:
+            save_pending_upgrade(orig_pending)
+        else:
+            clear_pending_upgrade()

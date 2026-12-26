@@ -23,12 +23,21 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from gpubindr.backends.colab_backend import ensure_colab_tunnel_running, select_best_colab_account, start_colab
+from gpubindr.backends.colab_backend import (
+    colab_available,
+    ensure_colab_tunnel_running,
+    select_best_colab_account,
+    start_colab,
+    stop_colab,
+)
 from gpubindr.backends.kaggle_backend import (
+    KaggleQueuedBridge,
     StartCancelled,
     cancel_kaggle_pending_kernel,
+    cancel_pending_upgrade,
     ensure_kaggle_log_stream,
     fetch_account_quota,
+    poll_pending_kaggle_upgrade,
     process_pending_cache_jobs,
     select_best_account,
     start_kaggle,
@@ -47,7 +56,9 @@ from gpubindr.config import (
     find_colab_account,
     find_kaggle_account,
     load_config,
+    load_pending_upgrade,
     load_state,
+    save_pending_upgrade,
     update_config,
     update_state,
 )
@@ -78,6 +89,7 @@ _ROTATING = threading.Event()
 _START_LOCK = threading.Lock()
 _START_CANCEL = threading.Event()
 _STARTING = threading.Event()
+_BRIDGE_LOCK = threading.Lock()
 _START_ERROR: dict[str, str] = {"msg": ""}
 _STATE_CACHE_LOCK = threading.Lock()
 _STATE_CACHE: dict[str, object] = {"sig": None, "state": None}
@@ -308,6 +320,12 @@ def _run_background_start(
                 return
 
         order = cfg.backend_order if provider == "auto" else [provider]
+        can_bridge = (
+            cfg.bridge_colab_on_queue
+            and provider == "auto"
+            and colab_available()
+            and select_best_colab_account(cfg, preferred_name=account_name) is not None
+        )
         last_err = ""
         for prov in order:
             if _START_CANCEL.is_set():
@@ -347,10 +365,19 @@ def _run_background_start(
                             on_progress=lambda m: print(f"[start] {m}", flush=True),
                             cancel_event=_START_CANCEL,
                             cache_auto=cache_auto or cfg.auto_cache_kaggle,
+                            bridge_after_s=cfg.queue_bridge_delay_s if can_bridge else None,
                         )
                         _activate_started_upstream(cfg, upstream)
                         print(f"[proxy] Startup READY -> kaggle/{acc.name} ({upstream.url})", flush=True)
                         return
+                    except KaggleQueuedBridge as qb:
+                        save_pending_upgrade(qb.pending)
+                        print(
+                            f"[bridge] kaggle/{acc.name} ({m_prof.key}) stayed QUEUED > {cfg.queue_bridge_delay_s}s "
+                            f"— bridging with Colab Free 1×T4 while keeping queue spot.",
+                            flush=True,
+                        )
+                        break
                     except StartCancelled as exc:
                         last_err = str(exc)
                         update_state(lambda s: setattr(s, "pending", None))
@@ -547,6 +574,28 @@ def _check_colab_health_tick(
     return True
 
 
+def _promote_pending_kaggle_if_ready(cfg: RouterConfig) -> bool:
+    """Promote a verified queued Kaggle kernel to active and shut down any Colab bridge."""
+    if not _BRIDGE_LOCK.acquire(blocking=False):
+        return False
+    try:
+        new_up = poll_pending_kaggle_upgrade(cfg)
+        if new_up is None:
+            return False
+        prev = load_state().active
+        _activate_started_upstream(cfg, new_up)
+        print(f"[bridge] Promoted active backend -> kaggle/{new_up.account_name} ({new_up.url})", flush=True)
+        if prev and prev.provider == "colab":
+            print(f"[bridge] Stopping temporary Colab bridge ({prev.account_name})...", flush=True)
+            try:
+                stop_colab(cfg, active=prev)
+            except Exception as exc:
+                print(f"[bridge] Warning stopping Colab bridge: {exc}", flush=True)
+        return True
+    finally:
+        _BRIDGE_LOCK.release()
+
+
 def _start_background_watchers(cfg_ref: dict[str, RouterConfig], stop_evt: threading.Event) -> None:
     def _metrics_flusher() -> None:
         while not stop_evt.wait(2.0):
@@ -568,12 +617,17 @@ def _start_background_watchers(cfg_ref: dict[str, RouterConfig], stop_evt: threa
     def _url_rotation_watcher() -> None:
         colab_fail_state: dict[str, object] = {"key": "", "fails": 0}
         while not stop_evt.wait(8.0):
+            cfg = load_config()
+            # Always advance/promote any queued Kaggle kernel even while on Colab or offline
+            try:
+                _promote_pending_kaggle_if_ready(cfg)
+            except Exception as exc:
+                print(f"[bridge] Poll error: {exc}", flush=True)
             st = load_state()
             active = st.active
             if not active:
                 colab_fail_state["fails"] = 0
                 continue
-            cfg = load_config()
             if active.provider == "colab":
                 try:
                     _check_colab_health_tick(cfg, active, colab_fail_state)
@@ -698,6 +752,7 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
 
             if route == "/__router/status" and self.command == "GET":
                 st = _get_cached_state()
+                pending_up = load_pending_upgrade()
                 with _METRICS_LOCK:
                     pending_reqs = _MEM_METRICS["total_requests"]
                 self._send_json(
@@ -711,6 +766,7 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
                         "start_cancelled": _START_CANCEL.is_set(),
                         "start_error": _START_ERROR["msg"],
                         "pending": st.pending.model_dump() if st.pending else None,
+                        "pending_upgrade": pending_up.model_dump() if pending_up else None,
                         "total_requests": st.total_requests + pending_reqs,
                         "last_request_at": max(st.last_request_at, _MEM_METRICS["last_request_at"]),
                         "active": st.active.model_dump(exclude={"api_key"}) if st.active else None,
@@ -786,8 +842,19 @@ def _make_handler(cfg_ref: dict[str, RouterConfig], shared_client: httpx.Client)
                     return True
                 was_rotating = _ROTATING.is_set()
                 _ROTATE_CANCEL.set()
+                cleared, cancel_msg = cancel_pending_upgrade(cfg)
+                if cleared is not None:
+                    print(f"[bridge] Cleared pending Kaggle upgrade ({cleared.kernel_id}): {cancel_msg}", flush=True)
                 print(f"[proxy] Rotation cancel requested (was_rotating={was_rotating}).", flush=True)
-                self._send_json(200, {"ok": True, "was_rotating": was_rotating})
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "was_rotating": was_rotating,
+                        "cleared_pending": cleared is not None,
+                        "message": cancel_msg,
+                    },
+                )
                 return True
 
             if route == "/__router/reset-rotate" and self.command == "POST":

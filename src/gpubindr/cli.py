@@ -15,6 +15,7 @@ from rich.text import Text
 
 from gpubindr import __version__
 from gpubindr.backends.colab_backend import (
+    colab_available,
     fetch_all_colab_quotas,
     get_colab_remote_status,
     run_colab_tunnel_loop,
@@ -23,6 +24,8 @@ from gpubindr.backends.colab_backend import (
     stop_colab,
 )
 from gpubindr.backends.kaggle_backend import (
+    KaggleQueuedBridge,
+    cancel_pending_upgrade,
     fetch_account_quota,
     fetch_all_quotas,
     get_kaggle_remote_status,
@@ -39,8 +42,10 @@ from gpubindr.config import (
     find_colab_account,
     find_kaggle_account,
     load_config,
+    load_pending_upgrade,
     load_state,
     resolve_openrouter_api_key,
+    save_pending_upgrade,
     update_config,
     update_state,
 )
@@ -106,14 +111,17 @@ def _fmt_duration(seconds: float) -> str:
 def _stop_active_backend(cfg: RouterConfig, quiet: bool = False) -> None:
     was_rotating = cancel_rotation(cfg)
     was_starting, cancel_msg = cancel_proxy_start_with_message(cfg)
+    cleared_pending, pending_msg = cancel_pending_upgrade(cfg)
     if was_rotating and not quiet:
         console.print("[yellow]Cancelled in-progress quota auto-rotation.[/yellow]")
     if (was_starting or cancel_msg) and not quiet:
         console.print(f"[yellow]{cancel_msg or 'Cancelled in-progress background startup (waiting for Kaggle kernel cleanup)...'}[/yellow]")
+    if cleared_pending and not quiet:
+        console.print(f"[yellow]{pending_msg}[/yellow]")
     st = load_state()
     active = st.active
     if active is None:
-        if not quiet and not was_rotating and not was_starting and not cancel_msg:
+        if not quiet and not was_rotating and not was_starting and not cancel_msg and not cleared_pending:
             console.print("[dim]No active remote GPU session.[/dim]")
         return
     if active.provider == "kaggle":
@@ -541,6 +549,7 @@ def up(
     ctx: Optional[int] = typer.Option(None, "--ctx", "-c", help="Context length override."),
     set_opencode: bool = typer.Option(False, "--opencode", help="Register gpu-router in OpenCode and set default."),
     cache_auto: bool = typer.Option(False, "--cache-auto", help="Save downloaded weights to a private Kaggle Dataset in the background for 0s future downloads."),
+    bridge: Optional[bool] = typer.Option(None, "--bridge/--no-bridge", help="\\[experimental] Bridge with Colab Free T4 while Kaggle stays QUEUED, auto-promoting when ready."),
 ) -> None:
     """Start the local proxy and launch the best available backend (auto-failover across Kaggle accounts)."""
     cfg = load_config()
@@ -588,14 +597,35 @@ def up(
                     from gpubindr.config import get_cached_dataset
                     if not get_cached_dataset(cfg, acc.name, m_prof.key, username=q.username or acc.username):
                         console.print("  [dim]Tip: add --cache-auto (or config set auto_cache_kaggle true) to save weights to a private Kaggle Dataset.[/dim]")
+                can_bridge = (
+                    (cfg.bridge_colab_on_queue if bridge is None else bridge)
+                    and provider == "auto"
+                    and colab_available()
+                    and select_best_colab_account(cfg, preferred_name=account) is not None
+                )
                 try:
                     def _prog(msg: str) -> None:
                         console.print(f"  [dim]{escape(msg)}[/dim]")
 
-                    upstream = start_kaggle(cfg, acc, m_prof, ctx=ctx, on_progress=_prog, cache_auto=eff_cache_auto)
+                    upstream = start_kaggle(
+                        cfg,
+                        acc,
+                        m_prof,
+                        ctx=ctx,
+                        on_progress=_prog,
+                        cache_auto=eff_cache_auto,
+                        bridge_after_s=cfg.queue_bridge_delay_s if can_bridge else None,
+                    )
                     _activate_upstream(upstream)
                     _print_ready(cfg, upstream)
                     return
+                except KaggleQueuedBridge as qb:
+                    save_pending_upgrade(qb.pending)
+                    console.print(
+                        f"[yellow]⏳ Kaggle '{acc.name}' ({m_prof.key}) stayed QUEUED > {cfg.queue_bridge_delay_s}s.[/yellow]\n"
+                        f"[cyan]▸ Bridging with Colab Free 1×T4 while keeping your Kaggle queue spot![/cyan]"
+                    )
+                    break  # proceed directly to Colab while proxy watches & promotes Kaggle when healthy
                 except Exception as exc:
                     last_err = str(exc)
                     console.print(f"[red]✗ Kaggle '{acc.name}' failed: {exc}[/red]")
@@ -715,6 +745,13 @@ def status() -> None:
     txt.append(f"  http://{cfg.proxy_host}:{cfg.proxy_port}/v1\n", style="cyan")
     txt.append("Requests   : ", style="dim")
     txt.append(f"{st.total_requests}\n")
+    pending_up = load_pending_upgrade()
+    if pending_up is not None:
+        txt.append("Queued     : ", style="dim")
+        txt.append(
+            f"kaggle/{pending_up.account_name} ({pending_up.model_key}) [{pending_up.phase.upper()}] · auto-promote on READY\n",
+            style="yellow",
+        )
 
     if active is None:
         if st.pending is not None:

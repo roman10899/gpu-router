@@ -567,6 +567,7 @@ class SettingsScreen(Screen):
         ol.add_option(Option(f"◷  Idle auto-stop      {_fmt_idle(cfg.idle_minutes)}", id="idle"))
         ol.add_option(Option(f"▤  Auto-cache Kaggle   {'on' if cfg.auto_cache_kaggle else 'off'}", id="auto_cache"))
         ol.add_option(Option(f"↻  Auto-rotate quota   {'on' if cfg.auto_rotate_quota else 'off'}", id="auto_rotate"))
+        ol.add_option(Option(f"⇄  Colab queue bridge  {'on' if cfg.bridge_colab_on_queue else 'off'} [exp]", id="bridge"))
         ol.add_option(Option(f"◈  Require proxy auth  {'on' if cfg.require_proxy_auth else 'off'}", id="proxy_auth"))
         ol.highlighted = min(prev, ol.option_count - 1)
 
@@ -594,6 +595,11 @@ class SettingsScreen(Screen):
             reload_proxy_config(updated)
             self._populate()
             self.app.toast(f"auto-rotate → {'on' if updated.auto_rotate_quota else 'off'}")  # type: ignore[attr-defined]
+        elif oid == "bridge":
+            updated = update_config(lambda c: setattr(c, "bridge_colab_on_queue", not c.bridge_colab_on_queue))
+            reload_proxy_config(updated)
+            self._populate()
+            self.app.toast(f"colab bridge → {'on' if updated.bridge_colab_on_queue else 'off'}")  # type: ignore[attr-defined]
         elif oid == "proxy_auth":
             updated = update_config(lambda c: setattr(c, "require_proxy_auth", not c.require_proxy_auth))
             reload_proxy_config(updated)

@@ -22,9 +22,14 @@ from gpubindr.config import (
     LOGS_DIR,
     ActiveUpstream,
     KaggleAccount,
+    PendingKaggleUpgrade,
     PendingStart,
     RouterConfig,
+    clear_pending_upgrade,
+    find_kaggle_account,
     get_cached_dataset,
+    load_pending_upgrade,
+    save_pending_upgrade,
     update_config,
     update_state,
 )
@@ -44,6 +49,16 @@ REMOTE_SCRIPT_PATH = Path(__file__).resolve().parent.parent / "remote" / "kaggle
 
 class StartCancelled(RuntimeError):
     """Raised when Kaggle kernel startup or quota rotation is cancelled by the user."""
+
+
+class KaggleQueuedBridge(RuntimeError):
+    """Raised when a Kaggle kernel stays QUEUED past `bridge_after_s` so Colab can bridge."""
+
+    def __init__(self, pending: PendingKaggleUpgrade) -> None:
+        super().__init__(
+            f"Kaggle kernel {pending.kernel_id} is still QUEUED; bridging with Colab while waiting."
+        )
+        self.pending = pending
 
 
 def _kaggle_bin() -> str:
@@ -524,6 +539,7 @@ def wait_for_kaggle_ready(
     cancel_event: threading.Event | None = None,
     reset_log: bool = False,
     managed_slug: str = "gpu-router-2t4",
+    bridge_after_s: int | None = None,
 ) -> ActiveUpstream:
     """Poll an already-pushed Kaggle kernel until GPU_ROUTER_READY appears or it fails/cancels."""
     total_gb = model.vram_gb + model.ram_table_gb
@@ -586,6 +602,20 @@ def wait_for_kaggle_ready(
                 ).stdout.strip()
                 st_up = st.upper()
                 if "QUEUED" in st_up:
+                    if bridge_after_s is not None and (now - t0) >= bridge_after_s:
+                        raise KaggleQueuedBridge(
+                            PendingKaggleUpgrade(
+                                account_name=account.name,
+                                username=username,
+                                kernel_id=kernel_id,
+                                model_key=model.key,
+                                ctx=ctx_val,
+                                queued_at=t0,
+                                stream_started=False,
+                                phase="queued",
+                                message="Waiting in Kaggle GPU queue (QUEUED)...",
+                            )
+                        )
                     msg = "Waiting in Kaggle GPU queue (QUEUED)..."
                     if msg != last_status:
                         last_status = msg
@@ -717,6 +747,7 @@ def start_kaggle(
     on_progress: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
     cache_auto: bool = False,
+    bridge_after_s: int | None = None,
 ) -> ActiveUpstream:
     ctx_val = ctx or model.default_ctx
     ensure_fresh_kaggle_token(account)
@@ -807,7 +838,13 @@ def start_kaggle(
             cancel_event=cancel_event,
             reset_log=True,
             managed_slug=cfg.kaggle_kernel_slug,
+            bridge_after_s=bridge_after_s,
         )
+    except KaggleQueuedBridge:
+        # Transitioning from startup -> background upgrade watcher while Colab bridges traffic;
+        # keep the remote kernel alive in Kaggle's queue.
+        update_state(lambda s: setattr(s, "pending", None) if (s.pending and s.pending.kernel_id == kernel_id) else None)
+        raise
     except Exception:
         update_state(lambda s: setattr(s, "pending", None) if (s.pending and s.pending.kernel_id == kernel_id) else None)
         raise
@@ -882,6 +919,144 @@ def parse_latest_ready_from_log(log_path: Path) -> dict | None:
     except Exception as exc:
         log.debug('parse_latest_ready_from_log failed: %s', exc)
     return None
+
+
+def check_kaggle_upstream_health(upstream: ActiveUpstream, timeout_s: float = 6.0) -> bool:
+    """Verify a Kaggle upstream answers HTTP 200 on /health (with DoH fallback)."""
+    if not upstream.url:
+        return False
+    url = f"{upstream.url.rstrip('/')}/health"
+    headers = {"Authorization": f"Bearer {upstream.api_key}"} if upstream.api_key else {}
+    try:
+        r = httpx.get(url, headers=headers, timeout=timeout_s)
+        if r.status_code == 200:
+            return True
+    except httpx.ConnectError:
+        alt = rewrite_url_with_doh(url)
+        if not alt:
+            return False
+        ip_url, host_hdr, ext = alt
+        try:
+            with httpx.Client(timeout=timeout_s) as client:
+                req = client.build_request("GET", ip_url, headers={**headers, **host_hdr}, extensions=ext)
+                r = client.send(req)
+                return r.status_code == 200
+        except Exception as exc:
+            log.debug("DoH health check failed for %s: %s", upstream.url, exc)
+            return False
+    except httpx.HTTPError as exc:
+        log.debug("Health check failed for %s: %s", upstream.url, exc)
+        return False
+    return False
+
+
+def poll_pending_kaggle_upgrade(cfg: RouterConfig) -> ActiveUpstream | None:
+    """Advance a queued Kaggle kernel in the background; return healthy ActiveUpstream when READY."""
+    pending = load_pending_upgrade()
+    if pending is None:
+        return None
+    acc = find_kaggle_account(cfg, pending.account_name)
+    if acc is None or not acc.enabled:
+        clear_pending_upgrade()
+        return None
+
+    ensure_fresh_kaggle_token(acc)
+    try:
+        st_out = subprocess.run(
+            [_kaggle_bin(), "kernels", "status", pending.kernel_id],
+            env=_account_env(acc),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            **no_window_kwargs(),
+        ).stdout.strip()
+    except Exception as exc:
+        log.debug("poll_pending_kaggle_upgrade status check failed for %s: %s", pending.kernel_id, exc)
+        return None
+
+    st_up = st_out.upper()
+    if "QUEUED" in st_up:
+        if pending.phase != "queued" or pending.stream_started:
+            pending.phase = "queued"
+            pending.stream_started = False
+            pending.message = "Waiting in Kaggle GPU queue (QUEUED)..."
+            save_pending_upgrade(pending)
+        return None
+
+    if any(k in st_up for k in ("ERROR", "CANCEL", "COMPLETE")):
+        stop_kaggle_log_stream(acc.name)
+        clear_pending_upgrade()
+        print(f"[bridge] Pending Kaggle kernel {pending.kernel_id} ended ({st_out}); staying on current backend.", flush=True)
+        return None
+
+    log_file = LOGS_DIR / f"kaggle-{acc.name}.log"
+    if "RUNNING" in st_up and not pending.stream_started:
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        stop_kaggle_log_stream(acc.name)
+        log_file.write_text("", encoding="utf-8")
+        ensure_kaggle_log_stream(acc, pending.kernel_id)
+        pending.stream_started = True
+        pending.phase = "running"
+        pending.run_started_at = pending.run_started_at or time.time()
+        pending.message = "Kernel RUNNING — streaming logs..."
+        save_pending_upgrade(pending)
+        print(f"[bridge] Pending Kaggle kernel {pending.kernel_id} is now RUNNING — streaming logs...", flush=True)
+
+    if pending.stream_started:
+        ensure_kaggle_log_stream(acc, pending.kernel_id)
+        txt = read_log_tail(log_file, max_bytes=131072)
+        if "400 Client Error: Bad Request" in txt and "GPU_ROUTER_READY" not in txt:
+            return None
+        payload = parse_latest_ready_from_log(log_file)
+        if payload and payload.get("url") and payload.get("api_key"):
+            candidate = ActiveUpstream(
+                provider="kaggle",
+                account_name=acc.name,
+                username=pending.username or acc.username,
+                kernel_id=pending.kernel_id,
+                model_key=str(payload.get("model_key", pending.model_key)),
+                model_alias=str(payload.get("model", pending.model_key)),
+                url=str(payload["url"]).rstrip("/"),
+                api_key=str(payload["api_key"]),
+                ctx=int(payload.get("ctx", pending.ctx)),
+                started_at=time.time(),
+                is_fallback=False,
+            )
+            if not check_kaggle_upstream_health(candidate):
+                pending.message = "Kaggle reported READY; verifying tunnel health..."
+                save_pending_upgrade(pending)
+                log.debug("Bridge candidate %s failed /health; keeping Colab active for retry.", candidate.url)
+                return None
+            clear_pending_upgrade()
+            return candidate
+        lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+        if lines and lines[-1][:110] != pending.message:
+            pending.message = lines[-1][:110]
+            save_pending_upgrade(pending)
+    return None
+
+
+def cancel_pending_upgrade(
+    cfg: RouterConfig,
+    managed_cancel: bool = True,
+) -> tuple[PendingKaggleUpgrade | None, str]:
+    """Clear any queued Kaggle bridge upgrade, stop its log stream, and cancel it on Kaggle."""
+    cleared = clear_pending_upgrade()
+    if cleared is None:
+        return None, ""
+    stop_kaggle_log_stream(cleared.account_name)
+    msg = f"Cancelled pending Kaggle upgrade ({cleared.kernel_id})."
+    if managed_cancel:
+        acc = find_kaggle_account(cfg, cleared.account_name)
+        if acc is not None:
+            _ok, cancel_msg = cancel_kaggle_pending_kernel(
+                acc, cleared.kernel_id, managed_slug=cfg.kaggle_kernel_slug
+            )
+            if cancel_msg:
+                msg = cancel_msg
+    return cleared, msg
 
 
 def sync_active_kaggle_url(active: ActiveUpstream) -> ActiveUpstream | None:

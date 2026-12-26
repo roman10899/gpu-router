@@ -25,7 +25,7 @@ from gpubindr.backends.kaggle_backend import (
     get_kaggle_remote_status,
     stop_kaggle_remote,
 )
-from gpubindr.config import load_config, load_state, update_state
+from gpubindr.config import load_config, load_pending_upgrade, load_state, update_state
 from gpubindr.opencode import (
     get_opencode_status,
     register_opencode_provider,
@@ -290,6 +290,12 @@ class GpuRouterApp(App):
             t.append("✓ gpu-router/uncensored", style="#7ee787")
         else:
             t.append(f"{oc['model'] or 'unset'}", style="#737373")
+        pending_up = load_pending_upgrade()
+        if pending_up is not None:
+            t.append(
+                f"\nqueued   kaggle/{pending_up.account_name} · {pending_up.model_key} [{pending_up.phase.upper()}]",
+                style="#fab283",
+            )
         status_w.update(t)
 
         prev = menu.highlighted or 0

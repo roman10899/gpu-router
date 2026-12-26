@@ -102,6 +102,8 @@ def test_tui_missing_cli_install_screen() -> None:
 
 
 def test_tui_shows_pending_queued_state() -> None:
+    from gpubindr.config import PendingKaggleUpgrade, clear_pending_upgrade, save_pending_upgrade
+
     orig = load_state()
     pending = PendingStart(
         provider="kaggle",
@@ -130,5 +132,31 @@ def test_tui_shows_pending_queued_state() -> None:
                     assert str(app.query_one("#menu").get_option_at_index(0).id) == "stop"
 
         asyncio.run(run())
+
+        # Also verify pending_upgrade (Colab queue bridge) displays on home screen
+        save_pending_upgrade(
+            PendingKaggleUpgrade(
+                account_name="k1",
+                username="u1",
+                kernel_id="u1/gpu-router-2t4",
+                model_key="qwen4-35b",
+                ctx=32768,
+                queued_at=time.time() - 30,
+                phase="running",
+            )
+        )
+        update_state(lambda s: (setattr(s, "active", None), setattr(s, "pending", None)))
+
+        async def run_bridge() -> None:
+            app = GpuRouterApp()
+            m1, m2, m3, m4, m5, m6 = _tui_mocks()
+            with m1, m2, m3, m4, m5, m6:
+                async with app.run_test(size=(100, 30)) as pilot:
+                    await pilot.pause(0.05)
+                    status_txt = str(app.query_one("#status-line").render())
+                    assert "queued" in status_txt and "qwen4-35b" in status_txt and "RUNNING" in status_txt
+
+        asyncio.run(run_bridge())
     finally:
+        clear_pending_upgrade()
         save_state(orig)
